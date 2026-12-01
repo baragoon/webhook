@@ -1,10 +1,6 @@
 // Modified in the webhook project.
 package yaml
 
-import (
-	"bytes"
-)
-
 // The parser implements the following grammar:
 //
 // stream               ::= STREAM-START implicit_document? explicit_document* STREAM-END
@@ -213,14 +209,12 @@ func yaml_parser_parse_document_start(parser *yaml_parser_t, event *yaml_event_t
 	}
 
 	// Parse extra document end indicators.
-	if !implicit {
-		for token.typ == yaml_DOCUMENT_END_TOKEN {
-			parser.explicit_document_end = true
-			skip_token(parser)
-			token = peek_token(parser)
-			if token == nil {
-				return false
-			}
+	for token.typ == yaml_DOCUMENT_END_TOKEN {
+		parser.explicit_document_end = true
+		skip_token(parser)
+		token = peek_token(parser)
+		if token == nil {
+			return false
 		}
 	}
 
@@ -241,6 +235,7 @@ func yaml_parser_parse_document_start(parser *yaml_parser_t, event *yaml_event_t
 			typ:        yaml_DOCUMENT_START_EVENT,
 			start_mark: token.start_mark,
 			end_mark:   token.end_mark,
+			implicit:   true,
 		}
 
 	} else if token.typ != yaml_STREAM_END_TOKEN {
@@ -334,6 +329,7 @@ func yaml_parser_parse_document_end(parser *yaml_parser_t, event *yaml_event_t) 
 	parser.explicit_document_end = !implicit
 
 	parser.tag_directives = parser.tag_directives[:0]
+	parser.tag_directives_by_handle = nil
 
 	parser.state = yaml_PARSE_DOCUMENT_START_STATE
 	*event = yaml_event_t{
@@ -458,12 +454,9 @@ func yaml_parser_parse_node(parser *yaml_parser_t, event *yaml_event_t, block, i
 			tag = tag_suffix
 			tag_suffix = nil
 		} else {
-			for i := range parser.tag_directives {
-				if bytes.Equal(parser.tag_directives[i].handle, tag_handle) {
-					tag = append([]byte(nil), parser.tag_directives[i].prefix...)
-					tag = append(tag, tag_suffix...)
-					break
-				}
+			if i, ok := parser.tag_directives_by_handle[string(tag_handle)]; ok {
+				tag = append([]byte(nil), parser.tag_directives[i].prefix...)
+				tag = append(tag, tag_suffix...)
 			}
 			if len(tag) == 0 {
 				yaml_parser_set_parser_error_context(parser,
@@ -1110,13 +1103,11 @@ func yaml_parser_process_directives(parser *yaml_parser_t,
 
 // Append a tag directive to the directives stack.
 func yaml_parser_append_tag_directive(parser *yaml_parser_t, value yaml_tag_directive_t, allow_duplicates bool, mark yaml_mark_t) bool {
-	for i := range parser.tag_directives {
-		if bytes.Equal(value.handle, parser.tag_directives[i].handle) {
-			if allow_duplicates {
-				return true
-			}
-			return yaml_parser_set_parser_error(parser, "found duplicate %TAG directive", mark)
+	if _, ok := parser.tag_directives_by_handle[string(value.handle)]; ok {
+		if allow_duplicates {
+			return true
 		}
+		return yaml_parser_set_parser_error(parser, "found duplicate %TAG directive", mark)
 	}
 
 	// [Go] I suspect the copy is unnecessary. This was likely done
@@ -1128,5 +1119,9 @@ func yaml_parser_append_tag_directive(parser *yaml_parser_t, value yaml_tag_dire
 	copy(value_copy.handle, value.handle)
 	copy(value_copy.prefix, value.prefix)
 	parser.tag_directives = append(parser.tag_directives, value_copy)
+	if parser.tag_directives_by_handle == nil {
+		parser.tag_directives_by_handle = make(map[string]int)
+	}
+	parser.tag_directives_by_handle[string(value_copy.handle)] = len(parser.tag_directives) - 1
 	return true
 }
