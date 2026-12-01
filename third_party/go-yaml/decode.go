@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -206,6 +208,7 @@ func (p *parser) scalar() *node {
 
 func (p *parser) sequence() *node {
 	n := p.node(sequenceNode)
+	n.tag = string(p.event.tag)
 	p.anchor(n, p.event.anchor)
 	p.expect(yaml_SEQUENCE_START_EVENT)
 	for p.peek() != yaml_SEQUENCE_END_EVENT {
@@ -217,6 +220,7 @@ func (p *parser) sequence() *node {
 
 func (p *parser) mapping() *node {
 	n := p.node(mappingNode)
+	n.tag = string(p.event.tag)
 	p.anchor(n, p.event.anchor)
 	p.expect(yaml_MAPPING_START_EVENT)
 	for p.peek() != yaml_MAPPING_END_EVENT {
@@ -235,6 +239,7 @@ type decoder struct {
 	mapType             reflect.Type
 	terrors             []string
 	strict              bool
+	legacyIntegers      bool
 	stringTimestampKeys bool
 	identityScalars     bool
 	jsonMergeKeys       bool
@@ -243,6 +248,9 @@ type decoder struct {
 	mergedKeys          *mapSliceKeys
 	destinationKeys     map[interface{}]interface{}
 	mergedItems         *mapSliceKeys
+	sourceIdentities    map[sourceIdentityCacheKey]interface{}
+	identityMapType     reflect.Type
+	identityKeyNode     *node
 
 	decodeCount int
 	aliasCount  int
@@ -271,7 +279,11 @@ func (d *decoder) terror(n *node, tag string, out reflect.Value) {
 	value := n.value
 	if tag != yaml_SEQ_TAG && tag != yaml_MAP_TAG {
 		if len(value) > 10 {
-			value = " `" + value[:7] + "...`"
+			end := 7
+			for end > 0 && !utf8.RuneStart(value[end]) {
+				end--
+			}
+			value = " `" + value[:end] + "...`"
 		} else {
 			value = " `" + value + "`"
 		}
@@ -319,10 +331,18 @@ func (d *decoder) prepare(n *node, out reflect.Value) (newout reflect.Value, unm
 			}
 		}
 	}
+	var pointerTypes map[reflect.Type]bool
 	again := true
 	for again {
 		again = false
 		if out.Kind() == reflect.Ptr {
+			if pointerTypes == nil {
+				pointerTypes = make(map[reflect.Type]bool)
+			}
+			if pointerTypes[out.Type()] {
+				failf("cannot decode into cyclic pointer type %s", out.Type())
+			}
+			pointerTypes[out.Type()] = true
 			if out.IsNil() {
 				out.Set(reflect.New(out.Type().Elem()))
 			}
@@ -362,19 +382,35 @@ func allowedAliasRatio(decodeCount int) float64 {
 		return 0.10
 	default:
 		// scale smoothly from 99% down to 10% over the range.
-		// this maps to 396,000 - 400,000 allowed alias-driven decodes over the range.
-		// 400,000 decode operations is ~100MB of allocations in worst-case scenarios (single-item maps).
+		// At the endpoints, this permits 396,000 and 400,000 alias-driven
+		// decodes respectively; intermediate limits may be higher.
 		return 0.99 - 0.89*(float64(decodeCount-alias_ratio_range_low)/alias_ratio_range)
 	}
 }
 
 func (d *decoder) unmarshal(n *node, out reflect.Value) (good bool) {
 	d.countDecode()
+	if d.identityMapType != nil && !d.identityScalars && n.kind != aliasNode && n.kind != documentNode {
+		defer func() {
+			if good {
+				d.sourceNodeIdentity(n, d.identityMapType)
+			}
+		}()
+	}
 	switch n.kind {
 	case documentNode:
 		return d.document(n, out)
 	case aliasNode:
 		return d.alias(n, out)
+	}
+	var cacheKey sourceIdentityCacheKey
+	cacheIdentity := d.identityScalars && out.Kind() == reflect.Interface
+	if cacheIdentity {
+		cacheKey = sourceIdentityCacheKey{node: n, mapType: d.mapType, timestampKey: d.stringTimestampKeys && d.identityKeyNode == n}
+		if identity, ok := d.sourceIdentities[cacheKey]; ok {
+			out.Set(reflect.ValueOf(identity))
+			return true
+		}
 	}
 	out, unmarshaled, good := d.prepare(n, out)
 	if unmarshaled {
@@ -390,7 +426,49 @@ func (d *decoder) unmarshal(n *node, out reflect.Value) (good bool) {
 	default:
 		panic("internal error: unknown node kind: " + strconv.Itoa(n.kind))
 	}
+	if good && d.identityScalars && out.Kind() == reflect.Interface && (n.kind == sequenceNode || n.kind == mappingNode) {
+		tag := n.tag
+		if tag == "" || tag == "!" {
+			if n.kind == sequenceNode {
+				tag = yaml_SEQ_TAG
+			} else {
+				tag = yaml_MAP_TAG
+			}
+		}
+		out.Set(reflect.ValueOf(sourceYAMLCollectionKey{Tag: tag, Value: out.Interface()}))
+	}
+	if good && cacheIdentity {
+		d.sourceIdentities[cacheKey] = out.Interface()
+	}
 	return good
+}
+
+func (d *decoder) unmarshalKey(n *node, out reflect.Value) (good bool) {
+	errorsBefore := len(d.terrors)
+	defer func() { good = good && len(d.terrors) == errorsBefore }()
+	target := n
+	for target.kind == aliasNode && target.alias != nil {
+		target = target.alias
+	}
+	previousKeyNode := d.identityKeyNode
+	if target.kind == scalarNode {
+		d.identityKeyNode = target
+	} else {
+		d.identityKeyNode = nil
+	}
+	defer func() { d.identityKeyNode = previousKeyNode }()
+	if d.identityScalars || d.identityMapType != nil {
+		return d.unmarshal(n, out)
+	}
+	if target.kind != sequenceNode && target.kind != mappingNode {
+		return d.unmarshal(n, out)
+	}
+	d.identityMapType = d.mapType
+	if out.Kind() != reflect.Interface {
+		d.identityMapType = reflect.TypeOf(MapSlice{})
+	}
+	defer func() { d.identityMapType = nil }()
+	return d.unmarshal(n, out)
 }
 
 func (d *decoder) countDecode() {
@@ -443,7 +521,7 @@ func (d *decoder) scalar(n *node, out reflect.Value) bool {
 		tag = yaml_STR_TAG
 		resolved = n.value
 	} else {
-		tag, resolved = resolveForDocument(n.tag, n.value, n.yaml11)
+		tag, resolved = resolveForDocumentMode(n.tag, n.value, n.yaml11, d.legacyIntegers)
 		if tag == yaml_BINARY_TAG {
 			data, err := base64.StdEncoding.DecodeString(resolved.(string))
 			if err != nil {
@@ -453,6 +531,14 @@ func (d *decoder) scalar(n *node, out reflect.Value) bool {
 		}
 	}
 	if d.identityScalars && out.Kind() == reflect.Interface {
+		if tag == yaml_TIMESTAMP_TAG && d.stringTimestampKeys && d.identityKeyNode == n {
+			resolved = n.value
+		}
+		if tag == yaml_FLOAT_TAG {
+			if exact, ok := exactFloatKey(n, d.legacyIntegers); ok {
+				resolved = exact
+			}
+		}
 		out.Set(reflect.ValueOf(sourceYAMLScalarKey{Tag: tag, Value: mappingKeyIdentity(resolved)}))
 		return true
 	}
@@ -484,6 +570,10 @@ func (d *decoder) scalar(n *node, out reflect.Value) bool {
 				text = []byte(n.value)
 			}
 			err := u.UnmarshalText(text)
+			if typeErr, ok := err.(*TypeError); ok {
+				d.terrors = append(d.terrors, typeErr.Errors...)
+				return false
+			}
 			if err != nil {
 				fail(err)
 			}
@@ -593,26 +683,38 @@ func (d *decoder) scalar(n *node, out reflect.Value) bool {
 			return true
 		}
 	case reflect.Float32, reflect.Float64:
+		setFloat := func(value float64) bool {
+			if out.Kind() == reflect.Float32 && !math.IsInf(value, 0) && math.IsInf(float64(float32(value)), 0) {
+				return false
+			}
+			out.SetFloat(value)
+			return true
+		}
 		switch resolved := resolved.(type) {
 		case int:
-			out.SetFloat(float64(resolved))
-			return true
+			if setFloat(float64(resolved)) {
+				return true
+			}
 		case int64:
-			out.SetFloat(float64(resolved))
-			return true
+			if setFloat(float64(resolved)) {
+				return true
+			}
 		case uint64:
-			out.SetFloat(float64(resolved))
-			return true
+			if setFloat(float64(resolved)) {
+				return true
+			}
 		case float64:
-			out.SetFloat(resolved)
-			return true
+			if setFloat(resolved) {
+				return true
+			}
 		case string:
 			if n.tag == "" && n.implicit {
 				plain := strings.ReplaceAll(resolved, "_", "")
 				if yamlStyleFloat.MatchString(plain) {
 					if value, err := strconv.ParseFloat(plain, 64); err == nil {
-						out.SetFloat(value)
-						return true
+						if setFloat(value) {
+							return true
+						}
 					}
 				}
 			}
@@ -671,8 +773,13 @@ func (d *decoder) sequence(n *node, out reflect.Value) (good bool) {
 	for i := 0; i < l; i++ {
 		e := reflect.New(et).Elem()
 		if ok := d.unmarshal(n.children[i], e); ok {
-			out.Index(j).Set(e)
-			j++
+			index := j
+			if out.Kind() == reflect.Array {
+				index = i
+			} else {
+				j++
+			}
+			out.Index(index).Set(e)
 		}
 	}
 	if out.Kind() != reflect.Array {
@@ -766,15 +873,15 @@ func (d *decoder) mapping(n *node, out reflect.Value) (good bool) {
 			continue
 		}
 		k := reflect.New(kt).Elem()
-		if d.unmarshal(n.children[i], k) {
+		if d.unmarshalKey(n.children[i], k) {
 			if !k.Comparable() {
 				failf("invalid map key: %#v", k.Interface())
 			}
-			key := d.mappingNodeKeyIdentity(n.children[i], k)
+			key := d.mappingNodeKeyIdentity(n.children[i], k, kt.Kind() == reflect.String)
 			index, duplicate := explicit.index(key)
 			if duplicate {
 				if d.strict {
-					d.terrors = append(d.terrors, fmt.Sprintf("line %d: key %#v already set in map", n.children[i+1].line+1, key))
+					d.terrors = append(d.terrors, fmt.Sprintf("line %d: key %#v already set in map", n.children[i].line+1, k.Interface()))
 					continue
 				}
 				if blocked.contains(key) {
@@ -867,12 +974,12 @@ func (d *decoder) mappingSlice(n *node, out reflect.Value) (good bool) {
 		}
 		item := MapItem{}
 		k := reflect.ValueOf(&item.Key).Elem()
-		if d.unmarshal(n.children[i], k) {
+		if d.unmarshalKey(n.children[i], k) {
 			if tracking {
-				key := d.mappingNodeKeyIdentity(n.children[i], k)
+				key := d.mappingNodeKeyIdentity(n.children[i], k, false)
 				if explicit.contains(key) {
 					if d.strict {
-						d.terrors = append(d.terrors, fmt.Sprintf("line %d: key %#v already set in map", n.children[i+1].line+1, item.Key))
+						d.terrors = append(d.terrors, fmt.Sprintf("line %d: key %#v already set in map", n.children[i].line+1, item.Key))
 						continue
 					}
 					if blocked.contains(key) {
@@ -912,7 +1019,20 @@ type sourceYAMLScalarKey struct {
 	Value interface{}
 }
 
-func (d *decoder) mappingNodeKeyIdentity(n *node, out reflect.Value) interface{} {
+type sourceYAMLDecimalKey string
+
+type sourceYAMLCollectionKey struct {
+	Tag   string
+	Value interface{}
+}
+
+type sourceIdentityCacheKey struct {
+	node         *node
+	mapType      reflect.Type
+	timestampKey bool
+}
+
+func (d *decoder) mappingNodeKeyIdentity(n *node, out reflect.Value, preserveStringSpelling bool) interface{} {
 	if d.identityScalars {
 		return mappingKeyIdentity(out.Interface())
 	}
@@ -922,7 +1042,7 @@ func (d *decoder) mappingNodeKeyIdentity(n *node, out reflect.Value) interface{}
 	if n.kind == scalarNode {
 		tag, value := yaml_STR_TAG, interface{}(n.value)
 		if n.tag != "" || n.implicit {
-			tag, value = resolveForDocument(n.tag, n.value, n.yaml11)
+			tag, value = resolveForDocumentMode(n.tag, n.value, n.yaml11, d.legacyIntegers)
 			if tag == yaml_TIMESTAMP_TAG && d.stringTimestampKeys {
 				value = n.value
 			}
@@ -934,26 +1054,93 @@ func (d *decoder) mappingNodeKeyIdentity(n *node, out reflect.Value) interface{}
 				value = string(data)
 			}
 		}
+		if preserveStringSpelling && !d.strict && tag != yaml_BINARY_TAG && tag != yaml_NULL_TAG {
+			value = n.value
+		} else if tag == yaml_FLOAT_TAG {
+			if exact, ok := exactFloatKey(n, d.legacyIntegers); ok {
+				value = exact
+			}
+		}
 		return sourceYAMLScalarKey{Tag: tag, Value: mappingKeyIdentity(value)}
 	}
 	if n.kind == sequenceNode || n.kind == mappingNode {
-		identityDecoder := newDecoder(false)
-		identityDecoder.identityScalars = true
-		identityDecoder.mapType = d.mapType
+		mapType := d.mapType
 		if out.Kind() != reflect.Interface {
 			// Typed keys may contain source mappings with collection keys.
-			identityDecoder.mapType = reflect.TypeOf(MapSlice{})
+			mapType = reflect.TypeOf(MapSlice{})
 		}
-		var identity interface{}
-		if !identityDecoder.unmarshal(n, reflect.ValueOf(&identity).Elem()) {
-			failf("cannot determine YAML mapping key identity")
-		}
-		if len(identityDecoder.terrors) != 0 {
-			fail(&TypeError{identityDecoder.terrors})
-		}
-		return identity
+		return d.sourceNodeIdentity(n, mapType)
 	}
 	return mappingKeyIdentity(out.Interface())
+}
+
+func exactFloatKey(n *node, legacyIntegers bool) (sourceYAMLDecimalKey, bool) {
+	tag, value := resolveValue(n.tag, n.value, n.yaml11, legacyIntegers)
+	if tag == yaml_INT_TAG {
+		switch v := value.(type) {
+		case int:
+			return exactDecimalKey(strconv.FormatInt(int64(v), 10))
+		case int64:
+			return exactDecimalKey(strconv.FormatInt(v, 10))
+		case uint64:
+			return exactDecimalKey(strconv.FormatUint(v, 10))
+		}
+	}
+	return exactDecimalKey(n.value)
+}
+
+func exactDecimalKey(value string) (sourceYAMLDecimalKey, bool) {
+	value = strings.ReplaceAll(value, "_", "")
+	if !yamlStyleFloat.MatchString(value) {
+		return "", false
+	}
+	sign := ""
+	if strings.HasPrefix(value, "-") {
+		sign = "-"
+	}
+	value = strings.TrimPrefix(strings.TrimPrefix(value, "+"), "-")
+	mantissa, exponent, hasExponent := strings.Cut(strings.ToLower(value), "e")
+	var scale big.Int
+	if hasExponent {
+		scale.SetString(exponent, 10)
+	}
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	if digits == "" {
+		return "0", true
+	}
+	trimmed := strings.TrimRight(digits, "0")
+	scale.Sub(&scale, big.NewInt(int64(len(fraction))))
+	scale.Add(&scale, big.NewInt(int64(len(digits)-len(trimmed))))
+	return sourceYAMLDecimalKey(sign + trimmed + "e" + scale.String()), true
+}
+
+func (d *decoder) sourceNodeIdentity(n *node, mapType reflect.Type) interface{} {
+	if d.sourceIdentities == nil {
+		d.sourceIdentities = make(map[sourceIdentityCacheKey]interface{})
+	}
+	timestampKey := d.stringTimestampKeys && d.identityKeyNode == n
+	cacheKey := sourceIdentityCacheKey{node: n, mapType: mapType, timestampKey: timestampKey}
+	if identity, ok := d.sourceIdentities[cacheKey]; ok {
+		return identity
+	}
+	identityDecoder := newDecoder(false)
+	identityDecoder.identityScalars = true
+	identityDecoder.legacyIntegers = d.legacyIntegers
+	identityDecoder.stringTimestampKeys = d.stringTimestampKeys
+	if timestampKey {
+		identityDecoder.identityKeyNode = n
+	}
+	identityDecoder.mapType = mapType
+	identityDecoder.sourceIdentities = d.sourceIdentities
+	var identity interface{}
+	if !identityDecoder.unmarshal(n, reflect.ValueOf(&identity).Elem()) {
+		failf("cannot determine YAML mapping key identity")
+	}
+	if len(identityDecoder.terrors) != 0 {
+		fail(&TypeError{identityDecoder.terrors})
+	}
+	return identity
 }
 
 type indexedYAMLKey struct {
@@ -995,6 +1182,9 @@ func scalarKey(key interface{}) bool {
 	switch key.(type) {
 	case nil, string, bool, int, int64, uint64, float64, encodedScalar, nanMappingKey:
 		return true
+	case sourceYAMLScalarKey:
+		value := reflect.ValueOf(key)
+		return value.Comparable() && value.Equal(value)
 	}
 	value := reflect.ValueOf(key)
 	if value.IsValid() {
@@ -1058,14 +1248,14 @@ func (keys *mapSliceKeys) index(key interface{}) (int, bool) {
 }
 
 func equivalentYAMLKey(a, b interface{}) bool {
-	return equivalentYAMLKeyActive(a, b, make(map[yamlKeyPair]bool))
+	return equivalentYAMLKeyActive(a, b, make(map[yamlKeyPair]bool), make(yamlFingerprintCache))
 }
 
 type yamlKeyPair struct {
 	left, right interface{}
 }
 
-func equivalentYAMLKeyActive(a, b interface{}, active map[yamlKeyPair]bool) bool {
+func equivalentYAMLKeyActive(a, b interface{}, active map[yamlKeyPair]bool, fingerprints yamlFingerprintCache) bool {
 	leftValue, rightValue := reflect.ValueOf(a), reflect.ValueOf(b)
 	if leftValue.IsValid() && rightValue.IsValid() &&
 		leftValue.Kind() == reflect.Ptr && rightValue.Kind() == reflect.Ptr &&
@@ -1085,15 +1275,16 @@ func equivalentYAMLKeyActive(a, b interface{}, active map[yamlKeyPair]bool) bool
 		}
 		buckets := make(map[string][]int, len(right))
 		for i, item := range right {
-			fingerprint := yamlItemFingerprint(item)
+			fingerprint := yamlItemFingerprintActive(item, make(map[interface{}]bool), fingerprints)
 			buckets[fingerprint] = append(buckets[fingerprint], i)
 		}
 		used := make([]bool, len(right))
 		for _, item := range left {
 			found := false
-			for _, i := range buckets[yamlItemFingerprint(item)] {
+			fingerprint := yamlItemFingerprintActive(item, make(map[interface{}]bool), fingerprints)
+			for _, i := range buckets[fingerprint] {
 				other := right[i]
-				if !used[i] && equivalentYAMLKeyActive(item.Key, other.Key, active) && equivalentYAMLKeyActive(item.Value, other.Value, active) {
+				if !used[i] && equivalentYAMLKeyActive(item.Key, other.Key, active, fingerprints) && equivalentYAMLKeyActive(item.Value, other.Value, active, fingerprints) {
 					used[i] = true
 					found = true
 					break
@@ -1111,7 +1302,7 @@ func equivalentYAMLKeyActive(a, b interface{}, active map[yamlKeyPair]bool) bool
 			return false
 		}
 		for i := range left {
-			if !equivalentYAMLKeyActive(left[i], right[i], active) {
+			if !equivalentYAMLKeyActive(left[i], right[i], active, fingerprints) {
 				return false
 			}
 		}
@@ -1120,7 +1311,7 @@ func equivalentYAMLKeyActive(a, b interface{}, active map[yamlKeyPair]bool) bool
 	left, right := reflect.ValueOf(a), reflect.ValueOf(b)
 	if left.IsValid() && right.IsValid() && left.Type() == right.Type() &&
 		(left.Kind() == reflect.Array || left.Kind() == reflect.Struct) && left.Type() != timeType {
-		return equivalentYAMLKeyFields(left, right, active)
+		return equivalentYAMLKeyFields(left, right, active, fingerprints)
 	}
 	if scalarKey(a) && scalarKey(b) {
 		return mappingKeyIdentity(a) == mappingKeyIdentity(b)
@@ -1128,7 +1319,7 @@ func equivalentYAMLKeyActive(a, b interface{}, active map[yamlKeyPair]bool) bool
 	return reflect.DeepEqual(a, b)
 }
 
-func equivalentYAMLKeyFields(left, right reflect.Value, active map[yamlKeyPair]bool) bool {
+func equivalentYAMLKeyFields(left, right reflect.Value, active map[yamlKeyPair]bool, fingerprints yamlFingerprintCache) bool {
 	var n int
 	if left.Kind() == reflect.Struct {
 		n = left.NumField()
@@ -1143,11 +1334,11 @@ func equivalentYAMLKeyFields(left, right reflect.Value, active map[yamlKeyPair]b
 			a, b = left.Index(i), right.Index(i)
 		}
 		if a.CanInterface() && b.CanInterface() {
-			if !equivalentYAMLKeyActive(a.Interface(), b.Interface(), active) {
+			if !equivalentYAMLKeyActive(a.Interface(), b.Interface(), active, fingerprints) {
 				return false
 			}
 		} else if a.Kind() == reflect.Array || a.Kind() == reflect.Struct {
-			if !equivalentYAMLKeyFields(a, b, active) {
+			if !equivalentYAMLKeyFields(a, b, active, fingerprints) {
 				return false
 			}
 		} else if (a.Kind() == reflect.Float32 || a.Kind() == reflect.Float64) && math.IsNaN(a.Float()) && math.IsNaN(b.Float()) {
@@ -1168,32 +1359,58 @@ func asMapSlice(value interface{}) (MapSlice, bool) {
 }
 
 func yamlKeyFingerprint(key interface{}) string {
-	return yamlKeyFingerprintActive(key, make(map[interface{}]bool))
+	return yamlKeyFingerprintActive(key, make(map[interface{}]bool), nil)
 }
+
+type yamlFingerprintSlice struct {
+	first  interface{}
+	length int
+}
+
+type yamlFingerprintCache map[yamlFingerprintSlice]string
 
 func fixedYAMLFingerprint(value string) string {
 	sum := sha256.Sum256([]byte(value))
 	return string(sum[:])
 }
 
-func yamlKeyFingerprintActive(key interface{}, active map[interface{}]bool) (fingerprint string) {
-	defer func() { fingerprint = fixedYAMLFingerprint(fingerprint) }()
+func yamlKeyFingerprintActive(key interface{}, active map[interface{}]bool, cache yamlFingerprintCache) (fingerprint string) {
 	value := reflect.ValueOf(key)
 	if value.IsValid() && value.Kind() == reflect.Ptr && !value.IsNil() {
 		if active[key] {
-			return fmt.Sprintf("cycle:%T", key)
+			return fixedYAMLFingerprint(fmt.Sprintf("cycle:%T", key))
 		}
 		active[key] = true
 		defer delete(active, key)
 	}
 	key = mappingKeyIdentity(key)
+	var cacheKey yamlFingerprintSlice
+	// Cycle fingerprints depend on the active pointer path.
+	if cache != nil && len(active) == 0 {
+		if items, ok := asMapSlice(key); ok && len(items) > 0 {
+			cacheKey = yamlFingerprintSlice{first: &items[0], length: len(items)}
+		} else if items, ok := key.([]interface{}); ok && len(items) > 0 {
+			cacheKey = yamlFingerprintSlice{first: &items[0], length: len(items)}
+		}
+	}
+	if cacheKey.first != nil {
+		if fingerprint, ok := cache[cacheKey]; ok {
+			return fingerprint
+		}
+	}
+	defer func() {
+		fingerprint = fixedYAMLFingerprint(fingerprint)
+		if cacheKey.first != nil {
+			cache[cacheKey] = fingerprint
+		}
+	}()
 	if timestamp, ok := key.(time.Time); ok {
 		return "time:" + timestamp.Format(time.RFC3339Nano)
 	}
 	if items, ok := asMapSlice(key); ok {
 		parts := make([]string, len(items))
 		for i, item := range items {
-			parts[i] = yamlItemFingerprintActive(item, active)
+			parts[i] = yamlItemFingerprintActive(item, active, cache)
 		}
 		sort.Strings(parts)
 		return "map:" + strings.Join(parts, "")
@@ -1202,7 +1419,7 @@ func yamlKeyFingerprintActive(key interface{}, active map[interface{}]bool) (fin
 		var result strings.Builder
 		result.WriteString("seq:")
 		for _, item := range items {
-			part := yamlKeyFingerprintActive(item, active)
+			part := yamlKeyFingerprintActive(item, active, cache)
 			result.WriteString(strconv.Itoa(len(part)))
 			result.WriteByte(':')
 			result.WriteString(part)
@@ -1210,7 +1427,7 @@ func yamlKeyFingerprintActive(key interface{}, active map[interface{}]bool) (fin
 		return result.String()
 	}
 	if value := reflect.ValueOf(key); value.IsValid() && (value.Kind() == reflect.Array || value.Kind() == reflect.Struct) {
-		return yamlCompositeFingerprint(value, active)
+		return yamlCompositeFingerprint(value, active, cache)
 	}
 	if scalarKey(key) {
 		v := reflect.ValueOf(key)
@@ -1218,14 +1435,14 @@ func yamlKeyFingerprintActive(key interface{}, active map[interface{}]bool) (fin
 			return fmt.Sprintf("%T:0", key)
 		}
 		if v.IsValid() && (v.Kind() == reflect.Complex64 || v.Kind() == reflect.Complex128) {
-			return yamlPrivateKeyFingerprint(v, active)
+			return yamlPrivateKeyFingerprint(v, active, cache)
 		}
 		return fmt.Sprintf("%T:%#v", key, key)
 	}
 	return fmt.Sprintf("%T", key)
 }
 
-func yamlCompositeFingerprint(value reflect.Value, active map[interface{}]bool) (fingerprint string) {
+func yamlCompositeFingerprint(value reflect.Value, active map[interface{}]bool, cache yamlFingerprintCache) (fingerprint string) {
 	defer func() { fingerprint = fixedYAMLFingerprint(fingerprint) }()
 	var result strings.Builder
 	fmt.Fprintf(&result, "%s:", value.Type())
@@ -1245,11 +1462,11 @@ func yamlCompositeFingerprint(value reflect.Value, active map[interface{}]bool) 
 		var part string
 		switch {
 		case field.CanInterface():
-			part = yamlKeyFingerprintActive(field.Interface(), active)
+			part = yamlKeyFingerprintActive(field.Interface(), active, cache)
 		case field.Kind() == reflect.Array || field.Kind() == reflect.Struct:
-			part = yamlCompositeFingerprint(field, active)
+			part = yamlCompositeFingerprint(field, active, cache)
 		default:
-			part = yamlPrivateKeyFingerprint(field, active)
+			part = yamlPrivateKeyFingerprint(field, active, cache)
 		}
 		result.WriteString(strconv.Itoa(len(part)))
 		result.WriteByte(':')
@@ -1258,7 +1475,7 @@ func yamlCompositeFingerprint(value reflect.Value, active map[interface{}]bool) 
 	return result.String()
 }
 
-func yamlPrivateKeyFingerprint(value reflect.Value, active map[interface{}]bool) (fingerprint string) {
+func yamlPrivateKeyFingerprint(value reflect.Value, active map[interface{}]bool, cache yamlFingerprintCache) (fingerprint string) {
 	defer func() { fingerprint = fixedYAMLFingerprint(fingerprint) }()
 	prefix := value.Type().String() + ":"
 	switch value.Kind() {
@@ -1266,9 +1483,9 @@ func yamlPrivateKeyFingerprint(value reflect.Value, active map[interface{}]bool)
 		if value.IsNil() {
 			return prefix + "nil"
 		}
-		return prefix + yamlPrivateKeyFingerprint(value.Elem(), active)
+		return prefix + yamlPrivateKeyFingerprint(value.Elem(), active, cache)
 	case reflect.Array, reflect.Struct:
-		return yamlCompositeFingerprint(value, active)
+		return yamlCompositeFingerprint(value, active, cache)
 	case reflect.Float32, reflect.Float64:
 		f := value.Float()
 		if math.IsNaN(f) {
@@ -1304,13 +1521,9 @@ func yamlPrivateKeyFingerprint(value reflect.Value, active map[interface{}]bool)
 	}
 }
 
-func yamlItemFingerprint(item MapItem) string {
-	return yamlItemFingerprintActive(item, make(map[interface{}]bool))
-}
-
-func yamlItemFingerprintActive(item MapItem, active map[interface{}]bool) (fingerprint string) {
+func yamlItemFingerprintActive(item MapItem, active map[interface{}]bool, cache yamlFingerprintCache) (fingerprint string) {
 	defer func() { fingerprint = fixedYAMLFingerprint(fingerprint) }()
-	k, v := yamlKeyFingerprintActive(item.Key, active), yamlKeyFingerprintActive(item.Value, active)
+	k, v := yamlKeyFingerprintActive(item.Key, active, cache), yamlKeyFingerprintActive(item.Value, active, cache)
 	return strconv.Itoa(len(k)) + ":" + k + strconv.Itoa(len(v)) + ":" + v
 }
 
@@ -1352,17 +1565,21 @@ func (d *decoder) mappingStruct(n *node, out reflect.Value) (good bool) {
 	var doneFields []bool
 	var doneInline map[string]bool
 	var mergeNodes []*node
-	seen := make(map[string]bool)
-	blocked := make(map[string]bool)
-	previousTarget, previousKeys := d.mergeTarget, d.mergedKeys
+	var explicit mapSliceKeys
+	var seen, blocked mapSliceKeys
+	previousTarget, previousKeys, previousDestinations := d.mergeTarget, d.mergedKeys, d.destinationKeys
 	if !d.mergeTarget.IsValid() || d.mergeTarget != out {
 		d.mergedKeys = new(mapSliceKeys)
+		d.destinationKeys = make(map[interface{}]interface{})
 	}
 	d.mergeTarget = out
-	defer func() { d.mergeTarget, d.mergedKeys = previousTarget, previousKeys }()
+	defer func() {
+		d.mergeTarget, d.mergedKeys, d.destinationKeys = previousTarget, previousKeys, previousDestinations
+	}()
 	if d.strict {
 		doneFields = make([]bool, len(sinfo.FieldsList))
 		doneInline = make(map[string]bool)
+		explicit = mapSliceKeys{}
 	}
 	for i := 0; i < l; i += 2 {
 		ni := n.children[i]
@@ -1374,10 +1591,23 @@ func (d *decoder) mappingStruct(n *node, out reflect.Value) (good bool) {
 			}
 			continue
 		}
+		if d.strict {
+			key := d.mappingNodeKeyIdentity(ni, name, false)
+			if explicit.contains(key) {
+				d.terrors = append(d.terrors, fmt.Sprintf("line %d: key %#v already set in map", ni.line+1, ni.value))
+				continue
+			}
+			explicit.add(key)
+		}
 		if !d.unmarshal(ni, name) {
 			continue
 		}
 		if info, ok := sinfo.FieldsMap[name.String()]; ok {
+			key := d.mappingNodeKeyIdentity(ni, name, false)
+			if !d.selectStructKey(key, &seen, &blocked) {
+				d.validateSkipped(n.children[i+1])
+				continue
+			}
 			if d.strict {
 				if doneFields[info.Id] {
 					d.terrors = append(d.terrors, fmt.Sprintf("line %d: field %s already set in type %s", ni.line+1, name.String(), out.Type()))
@@ -1391,34 +1621,46 @@ func (d *decoder) mappingStruct(n *node, out reflect.Value) (good bool) {
 			} else {
 				field = out.FieldByIndex(info.Inline)
 			}
-			if !d.selectStructKey(name.String(), seen, blocked) {
+			if previous, exists := d.destinationKeys[name.Interface()]; exists && !equivalentYAMLKey(previous, key) {
+				failf("distinct YAML keys map to the same destination key: %#v", name.Interface())
+			}
+			d.destinationKeys[name.Interface()] = key
+			d.unmarshal(n.children[i+1], field)
+		} else if sinfo.InlineMap != nil {
+			key := d.mappingNodeKeyIdentity(ni, name, false)
+			if !d.selectStructKey(key, &seen, &blocked) {
 				d.validateSkipped(n.children[i+1])
 				continue
 			}
-			d.unmarshal(n.children[i+1], field)
-		} else if sinfo.InlineMap != nil {
+			if previous, exists := d.destinationKeys[name.Interface()]; exists && !equivalentYAMLKey(previous, key) {
+				failf("distinct YAML keys map to the same destination key: %#v", name.Interface())
+			}
 			if inlineMap.IsNil() {
 				inlineMap.Set(reflect.MakeMap(inlineMap.Type()))
 			}
 			if d.strict {
 				if doneInline[name.String()] {
-					d.terrors = append(d.terrors, fmt.Sprintf("line %d: key %#v already set in map", n.children[i+1].line+1, name.Interface()))
+					d.terrors = append(d.terrors, fmt.Sprintf("line %d: key %#v already set in map", ni.line+1, name.Interface()))
 					continue
 				}
 				doneInline[name.String()] = true
 			}
-			if !d.selectStructKey(name.String(), seen, blocked) {
-				d.validateSkipped(n.children[i+1])
+			value := reflect.New(elemType).Elem()
+			if !d.unmarshal(n.children[i+1], value) {
 				continue
 			}
-			value := reflect.New(elemType).Elem()
-			d.unmarshal(n.children[i+1], value)
+			d.destinationKeys[name.Interface()] = key
 			if d.strict {
 				inlineMap.SetMapIndex(name, value)
 			} else {
-				d.setMapIndex(n.children[i+1], inlineMap, name, value)
+				d.setMapIndex(ni, inlineMap, name, value)
 			}
 		} else if d.strict {
+			key := d.mappingNodeKeyIdentity(ni, name, false)
+			if d.mergedKeys.contains(key) {
+				d.validateSkipped(n.children[i+1])
+				continue
+			}
 			d.terrors = append(d.terrors, fmt.Sprintf("line %d: field %s not found in type %s", ni.line+1, name.String(), out.Type()))
 		}
 	}
@@ -1428,13 +1670,13 @@ func (d *decoder) mappingStruct(n *node, out reflect.Value) (good bool) {
 	return true
 }
 
-func (d *decoder) selectStructKey(key string, seen, blocked map[string]bool) bool {
-	if seen[key] {
-		return !blocked[key]
+func (d *decoder) selectStructKey(key interface{}, seen, blocked *mapSliceKeys) bool {
+	if seen.contains(key) {
+		return !blocked.contains(key)
 	}
-	seen[key] = true
+	seen.add(key)
 	if d.mergedKeys.contains(key) {
-		blocked[key] = true
+		blocked.add(key)
 		return false
 	}
 	d.mergedKeys.add(key)

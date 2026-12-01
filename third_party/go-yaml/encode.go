@@ -35,6 +35,8 @@ type encoder struct {
 	inFlow    bool
 	keyEvents []*[]yaml_event_t
 	keyPath   map[keyReference]bool
+	hookPath  map[keyReference]bool
+	hookDepth int
 	// doneInit holds whether the initial stream_start_event has been
 	// emitted.
 	doneInit bool
@@ -118,6 +120,10 @@ func (e *encoder) marshalDoc(tag string, in reflect.Value) {
 }
 
 func (e *encoder) marshal(tag string, in reflect.Value) {
+	e.marshalValue(tag, in, false, nil)
+}
+
+func (e *encoder) marshalValue(tag string, in reflect.Value, skipMarshaler bool, hookInputs []keyReference) {
 	for in.IsValid() && in.Kind() == reflect.Interface && !in.IsNil() {
 		in = in.Elem()
 	}
@@ -125,9 +131,7 @@ func (e *encoder) marshal(tag string, in reflect.Value) {
 		e.nilv()
 		return
 	}
-	var activeRef keyReference
-	hasActiveRef := false
-	if len(e.keyEvents) != 0 && (in.Kind() == reflect.Ptr || in.Kind() == reflect.Map || in.Kind() == reflect.Slice) && !in.IsNil() {
+	if (in.Kind() == reflect.Ptr || in.Kind() == reflect.Map || in.Kind() == reflect.Slice) && !in.IsNil() {
 		ref := keyReference{typ: in.Type(), pointer: uintptr(in.UnsafePointer())}
 		if in.Kind() == reflect.Slice {
 			ref.len, ref.cap = in.Len(), in.Cap()
@@ -136,13 +140,20 @@ func (e *encoder) marshal(tag string, in reflect.Value) {
 			e.keyPath = make(map[keyReference]bool)
 		}
 		if e.keyPath[ref] {
-			failf("cannot marshal cyclic mapping key")
+			if len(e.keyEvents) != 0 {
+				failf("cannot marshal cyclic mapping key")
+			}
+			failf("cannot marshal cyclic value")
 		}
 		e.keyPath[ref] = true
-		activeRef, hasActiveRef = ref, true
 		defer delete(e.keyPath, ref)
+		_, isMarshaler := in.Interface().(Marshaler)
+		if !skipMarshaler && (in.Kind() == reflect.Ptr || isMarshaler) {
+			hookInputs = append(hookInputs, ref)
+		}
 	}
 	iface := in.Interface()
+	skipChildMarshaler := skipMarshaler
 	switch m := iface.(type) {
 	case jsonNumber:
 		integer, err := m.Int64()
@@ -169,6 +180,39 @@ func (e *encoder) marshal(tag string, in reflect.Value) {
 		// purposes because YAML has special support for
 		// timestamps.
 	case Marshaler:
+		if skipMarshaler {
+			break
+		}
+		if e.hookDepth >= 1000 {
+			failf("cannot marshal excessive nested MarshalYAML calls")
+		}
+		e.hookDepth++
+		defer func() { e.hookDepth-- }()
+		hookType := in.Type()
+		for hookType.Kind() == reflect.Ptr {
+			hookType = hookType.Elem()
+		}
+		if e.hookPath == nil {
+			e.hookPath = make(map[keyReference]bool)
+		}
+		for _, ref := range hookInputs {
+			if e.hookPath[ref] {
+				if len(e.keyEvents) != 0 {
+					failf("cannot marshal cyclic mapping key")
+				}
+				failf("cannot marshal cyclic value")
+			}
+		}
+		for _, ref := range hookInputs {
+			e.hookPath[ref] = true
+			delete(e.keyPath, ref)
+		}
+		defer func() {
+			for _, ref := range hookInputs {
+				delete(e.hookPath, ref)
+				e.keyPath[ref] = true
+			}
+		}()
 		v, err := m.MarshalYAML()
 		if err != nil {
 			fail(err)
@@ -182,21 +226,31 @@ func (e *encoder) marshal(tag string, in reflect.Value) {
 			e.nilv()
 			return
 		}
-		if len(e.keyEvents) != 0 && (in.Kind() == reflect.Ptr || in.Kind() == reflect.Map || in.Kind() == reflect.Slice) && !in.IsNil() {
+		resultType := in.Type()
+		for resultType.Kind() == reflect.Ptr {
+			resultType = resultType.Elem()
+		}
+		if resultType != hookType {
+			e.marshalValue(tag, in, false, nil)
+			return
+		}
+		if (in.Kind() == reflect.Ptr || in.Kind() == reflect.Map || in.Kind() == reflect.Slice) && !in.IsNil() {
 			ref := keyReference{typ: in.Type(), pointer: uintptr(in.UnsafePointer())}
 			if in.Kind() == reflect.Slice {
 				ref.len, ref.cap = in.Len(), in.Cap()
 			}
+			skipChildMarshaler = in.Kind() == reflect.Ptr
 			if e.keyPath == nil {
 				e.keyPath = make(map[keyReference]bool)
 			}
-			if e.keyPath[ref] && (!hasActiveRef || ref != activeRef) {
-				failf("cannot marshal cyclic mapping key")
+			if e.keyPath[ref] {
+				if len(e.keyEvents) != 0 {
+					failf("cannot marshal cyclic mapping key")
+				}
+				failf("cannot marshal cyclic value")
 			}
-			if !hasActiveRef || ref != activeRef {
-				e.keyPath[ref] = true
-				defer delete(e.keyPath, ref)
-			}
+			e.keyPath[ref] = true
+			defer delete(e.keyPath, ref)
 		}
 	case encoding.TextMarshaler:
 		text, err := m.MarshalText()
@@ -210,14 +264,14 @@ func (e *encoder) marshal(tag string, in reflect.Value) {
 	}
 	switch in.Kind() {
 	case reflect.Interface:
-		e.marshal(tag, in.Elem())
+		e.marshalValue(tag, in.Elem(), skipChildMarshaler, hookInputs)
 	case reflect.Map:
 		e.mapv(tag, in)
 	case reflect.Ptr:
 		if in.Type() == ptrTimeType {
 			e.timev(tag, in.Elem())
 		} else {
-			e.marshal(tag, in.Elem())
+			e.marshalValue(tag, in.Elem(), skipChildMarshaler, hookInputs)
 		}
 	case reflect.Struct:
 		if in.Type() == timeType {
@@ -281,16 +335,32 @@ func (e *encoder) mapv(tag string, in reflect.Value) {
 		}
 		sort.Slice(entries, func(i, j int) bool {
 			keys := keyList{entries[i].key, entries[j].key}
-			if keys.Less(0, 1) {
-				return true
-			}
-			if keys.Less(1, 0) {
-				return false
-			}
-			capture(&entries[i])
-			capture(&entries[j])
-			return entries[i].order < entries[j].order
+			return keys.Less(0, 1)
 		})
+		var groups [][2]int
+		for start := 0; start < len(entries); {
+			end := start + 1
+			for end < len(entries) {
+				keys := keyList{entries[start].key, entries[end].key}
+				if keys.Less(0, 1) || keys.Less(1, 0) {
+					break
+				}
+				end++
+			}
+			if end-start > 1 {
+				groups = append(groups, [2]int{start, end})
+			}
+			start = end
+		}
+		for _, bounds := range groups {
+			group := entries[bounds[0]:bounds[1]]
+			for i := range group {
+				capture(&group[i])
+			}
+			sort.Slice(group, func(i, j int) bool {
+				return group[i].order < group[j].order
+			})
+		}
 		var keys mapSliceKeys
 		for _, entry := range entries {
 			if entry.captured {
@@ -328,6 +398,11 @@ func (e *encoder) emitCapturedMappingKey(key interface{}, events []yaml_event_t,
 		failf("cannot marshal duplicate mapping key")
 	}
 	keys.add(key)
+	if len(e.keyEvents) != 0 {
+		parent := e.keyEvents[len(e.keyEvents)-1]
+		*parent = append(*parent, events...)
+		return
+	}
 	for _, event := range events {
 		e.event = event
 		e.emit()

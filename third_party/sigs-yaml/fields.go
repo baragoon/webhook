@@ -21,11 +21,11 @@ import (
 
 // indirect walks down 'value' using temporary values for nil pointers,
 // until it gets to a non-pointer.
-// if it encounters an Unmarshaler, indirect stops and returns that.
+// if it encounters an Unmarshaler, indirect stops and reports it.
 // if decodingNull is true, indirect stops at the last pointer so it can be set to nil.
-func indirect(value reflect.Value, decodingNull bool) (json.Unmarshaler, encoding.TextUnmarshaler, reflect.Value, error) {
+func indirect(value reflect.Value, decodingNull bool) (bool, reflect.Value, error) {
 	if !value.IsValid() {
-		return nil, nil, value, nil
+		return false, value, nil
 	}
 	// If 'value' is a named type and is addressable,
 	// start with its address, so that if the type has pointer methods,
@@ -67,31 +67,45 @@ func indirect(value reflect.Value, decodingNull bool) (json.Unmarshaler, encodin
 				allocatedTypes = make(map[reflect.Type]bool)
 			}
 			if allocatedTypes[value.Type()] {
-				return nil, nil, reflect.Value{}, fmt.Errorf("cyclic pointer type %s", value.Type())
+				return false, reflect.Value{}, fmt.Errorf("cyclic pointer type %s", value.Type())
 			}
 			allocatedTypes[value.Type()] = true
-			value = reflect.New(value.Type().Elem())
+			typ := value.Type()
+			temporary := reflect.New(typ.Elem())
+			if !temporary.Type().ConvertibleTo(typ) {
+				return false, reflect.Value{}, fmt.Errorf("cannot allocate pointer of type %s", typ)
+			}
+			value = temporary.Convert(typ)
 		} else {
 			if seenPointers == nil {
 				seenPointers = make(map[pointerKey]bool)
 			}
 			pointer := pointerKey{value.Type(), value.Pointer()}
 			if seenPointers[pointer] {
-				return nil, nil, reflect.Value{}, fmt.Errorf("cyclic pointer of type %s", value.Type())
+				return false, reflect.Value{}, fmt.Errorf("cyclic pointer of type %s", value.Type())
 			}
 			seenPointers[pointer] = true
 		}
-		if value.CanInterface() && value.Type().NumMethod() > 0 {
-			if u, ok := value.Interface().(json.Unmarshaler); ok {
-				return u, nil, reflect.Value{}, nil
-			}
-			if u, ok := value.Interface().(encoding.TextUnmarshaler); ok {
-				return nil, u, reflect.Value{}, nil
-			}
+		if hasUnmarshalHook(value) {
+			return true, reflect.Value{}, nil
 		}
 		value = value.Elem()
 	}
-	return nil, nil, value, nil
+	if jsonV2Enabled && value.IsValid() && value.Kind() != reflect.Ptr && value.Type().Name() != "" && value.CanAddr() && value.Addr().CanInterface() {
+		if hasUnmarshalHook(value.Addr()) {
+			return true, reflect.Value{}, nil
+		}
+	}
+	return false, value, nil
+}
+
+func hasUnmarshalHook(value reflect.Value) bool {
+	if !value.CanInterface() || value.Type().NumMethod() == 0 {
+		return false
+	}
+	_, jsonHook := value.Interface().(json.Unmarshaler)
+	_, textHook := value.Interface().(encoding.TextUnmarshaler)
+	return jsonHook || textHook || hasJSONFromUnmarshaler(value)
 }
 
 func fieldByIndex(value reflect.Value, index []int) reflect.Value {
@@ -110,9 +124,10 @@ func fieldByIndex(value reflect.Value, index []int) reflect.Value {
 
 // A field represents a single field found in a struct.
 type field struct {
-	name      string
-	nameBytes []byte                 // []byte(name)
-	equalFold func(s, t []byte) bool // bytes.EqualFold or equivalent
+	name       string
+	nameBytes  []byte                 // []byte(name)
+	equalFold  func(s, t []byte) bool // bytes.EqualFold or equivalent
+	caseStrict bool
 
 	tag   bool
 	index []int
@@ -210,7 +225,7 @@ func typeFields(t reflect.Type) []field {
 				if tag == "-" {
 					continue
 				}
-				name, _, _ := strings.Cut(tag, ",")
+				name, options, _ := strings.Cut(tag, ",")
 				if !isValidTag(name) {
 					name = ""
 				}
@@ -224,17 +239,19 @@ func typeFields(t reflect.Type) []field {
 					ft = ft.Elem()
 				}
 
+				embedded := sf.Anonymous || jsonV2Enabled && hasTagOption(options, "embed")
 				// Record found field and index sequence.
-				if name != "" || !sf.Anonymous || ft.Kind() != reflect.Struct {
+				if name != "" || !embedded || ft.Kind() != reflect.Struct {
 					tagged := name != ""
 					if name == "" {
 						name = sf.Name
 					}
 					fields = append(fields, fillField(field{
-						name:  name,
-						tag:   tagged,
-						index: index,
-						typ:   ft,
+						name:       name,
+						tag:        tagged,
+						index:      index,
+						typ:        ft,
+						caseStrict: jsonV2Enabled && hasTagOption(options, "case:strict"),
 					}))
 					if count[f.typ] > 1 {
 						// If there were multiple instances, add a second,
@@ -286,9 +303,27 @@ func typeFields(t reflect.Type) []field {
 	}
 
 	fields = out
-	sort.Sort(byIndex(fields))
+	if jsonV2Enabled {
+		sort.Slice(fields, func(i, j int) bool {
+			if len(fields[i].index) != len(fields[j].index) {
+				return len(fields[i].index) < len(fields[j].index)
+			}
+			return byIndex(fields).Less(i, j)
+		})
+	} else {
+		sort.Sort(byIndex(fields))
+	}
 
 	return fields
+}
+
+func hasTagOption(options, option string) bool {
+	for _, current := range strings.Split(options, ",") {
+		if current == option {
+			return true
+		}
+	}
+	return false
 }
 
 // dominantField looks through the fields, all of which are known to
@@ -365,7 +400,7 @@ func isValidTag(s string) bool {
 	}
 	for _, c := range s {
 		switch {
-		case strings.ContainsRune("!#$%&()*+-./:<=>?@[]^_{|}~ ", c):
+		case strings.ContainsRune("!#$%&()*+-./:;<=>?@[]^_{|}~ ", c):
 			// Backslash and quote chars are reserved, but
 			// otherwise any punctuation chars are allowed
 			// in a tag name.

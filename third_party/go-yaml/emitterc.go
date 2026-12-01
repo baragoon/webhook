@@ -343,7 +343,7 @@ func yaml_emitter_emit_document_start(emitter *yaml_emitter_t, event *yaml_event
 			implicit = false
 		}
 
-		if emitter.open_ended && (event.version_directive != nil || len(event.tag_directives) > 0) {
+		if !first && emitter.implicit_document_end && (event.version_directive != nil || len(event.tag_directives) > 0) {
 			if !yaml_emitter_write_indicator(emitter, []byte("..."), true, false, false) {
 				return false
 			}
@@ -450,6 +450,7 @@ func yaml_emitter_emit_document_end(emitter *yaml_emitter_t, event *yaml_event_t
 	if !yaml_emitter_flush(emitter) {
 		return false
 	}
+	emitter.implicit_document_end = event.implicit
 	emitter.state = yaml_EMIT_DOCUMENT_START_STATE
 	for i := range emitter.tag_directives {
 		emitter.tag_directives[i] = yaml_tag_directive_t{}
@@ -828,7 +829,7 @@ func yaml_emitter_select_scalar_style(emitter *yaml_emitter_t, event *yaml_event
 
 	if style == yaml_PLAIN_SCALAR_STYLE {
 		if len(emitter.scalar_data.value) == 0 {
-			if !emitter.mapping_context && (emitter.flow_level > 0 || emitter.simple_key_context) {
+			if !emitter.mapping_context && len(event.anchor) == 0 && (emitter.flow_level > 0 || emitter.simple_key_context) {
 				style = yaml_SINGLE_QUOTED_SCALAR_STYLE
 			}
 		} else if emitter.flow_level > 0 && !emitter.scalar_data.flow_plain_allowed ||
@@ -1003,6 +1004,10 @@ func yaml_emitter_analyze_tag(emitter *yaml_emitter_t, tag []byte) bool {
 
 // Check if a scalar is valid.
 func yaml_emitter_analyze_scalar(emitter *yaml_emitter_t, value []byte) bool {
+	if !utf8.Valid(value) {
+		return yaml_emitter_set_emitter_error(emitter, "scalar value must be valid UTF-8")
+	}
+
 	var (
 		block_indicators   = false
 		flow_indicators    = false

@@ -2,11 +2,13 @@ package yaml
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
 
-	goyaml "go.yaml.in/yaml/v2"
+	goyaml "github.com/baragoon/webhook/third_party/go-yaml"
 )
 
 func TestConversionDoesNotAllocateDestinationOnError(t *testing.T) {
@@ -63,6 +65,43 @@ func TestStrictFixedArrayElements(t *testing.T) {
 
 type numericString string
 
+type definedNumericPointer *numericString
+
+func TestIndirectPointerHooks(t *testing.T) {
+	t.Run("defined pointer", func(t *testing.T) {
+		var pointer definedNumericPointer
+		hasHook, value, err := indirect(reflect.ValueOf(&pointer), false)
+		if err != nil || hasHook != jsonV2Enabled || value.IsValid() == hasHook {
+			t.Fatalf("indirect = %v, %v, %v", hasHook, value, err)
+		}
+		if pointer != nil {
+			t.Fatal("destination pointer was allocated during inspection")
+		}
+		var direct definedNumericPointer
+		jsonErr := json.Unmarshal([]byte("42"), &direct)
+		if (jsonErr == nil) != jsonV2Enabled {
+			t.Fatalf("JSON defined pointer = %#v, %v", direct, jsonErr)
+		}
+		if err := Unmarshal([]byte("42"), &pointer); err != nil || pointer == nil || *pointer != "42" {
+			t.Fatalf("defined pointer = %#v, %v", pointer, err)
+		}
+	})
+	t.Run("ordinary pointer", func(t *testing.T) {
+		var pointer *numericString
+		hasHook, value, err := indirect(reflect.ValueOf(&pointer), false)
+		if err != nil || !hasHook || value.IsValid() || pointer != nil {
+			t.Fatalf("indirect = %v, %v, %v, pointer = %#v", hasHook, value, err, pointer)
+		}
+		var direct *numericString
+		if err := json.Unmarshal([]byte("42"), &direct); err != nil || direct == nil || *direct != "42" {
+			t.Fatalf("JSON ordinary pointer = %#v, %v", direct, err)
+		}
+		if err := Unmarshal([]byte("42"), &pointer); err != nil || pointer == nil || *pointer != "42" {
+			t.Fatalf("ordinary pointer = %#v, %v", pointer, err)
+		}
+	})
+}
+
 func (s *numericString) UnmarshalJSON(data []byte) error {
 	var value int
 	if err := json.Unmarshal(data, &value); err != nil {
@@ -86,7 +125,7 @@ func TestMapElementCustomDecoder(t *testing.T) {
 func TestIndirectInaccessiblePointer(t *testing.T) {
 	value := numericString("42")
 	target := struct{ hidden *numericString }{hidden: &value}
-	_, _, got, err := indirect(reflect.ValueOf(target).Field(0), false)
+	_, got, err := indirect(reflect.ValueOf(target).Field(0), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,10 +236,10 @@ func TestMergePrecedenceForStructFields(t *testing.T) {
 			if err := decode([]byte(doc), &got); err != nil || got.ID != "chosen" {
 				t.Errorf("strict=%t %q: %#v, %v", strict, doc, got, err)
 			}
-			var inherited config
-			if err := decode([]byte("<<: {ID: inherited}\n"), &inherited); err != nil || inherited.ID != "inherited" {
-				t.Errorf("strict=%t inherited field = %#v, %v", strict, inherited, err)
-			}
+		}
+		var inherited config
+		if err := decode([]byte("<<: {ID: inherited}\n"), &inherited); err != nil || inherited.ID != "inherited" {
+			t.Errorf("strict=%t inherited field = %#v, %v", strict, inherited, err)
 		}
 		var got config
 		if err := decode([]byte("tags: {ID: first, id: second}\n"), &got); err != nil || len(got.Tags) != 2 {
@@ -345,6 +384,44 @@ func TestFloat64MapKeyPrecision(t *testing.T) {
 	}
 }
 
+func TestLegacyFloatMapKeyPrecision(t *testing.T) {
+	var legacy, normal map[string]string
+	doc := []byte("16777217.0: value\n")
+	if err := UnmarshalWithLegacyFloatStrings(doc, &legacy); err != nil || legacy["1.6777216e+07"] != "value" {
+		t.Fatalf("legacy key = %#v, %v", legacy, err)
+	}
+	if err := Unmarshal(doc, &normal); err != nil || normal["1.6777217e+07"] != "value" {
+		t.Fatalf("normal key = %#v, %v", normal, err)
+	}
+}
+
+func TestLegacyTaggedIntegerCompatibility(t *testing.T) {
+	doc := []byte("value: !!int 0755\n")
+	var legacy, normal struct {
+		Value string `json:"value"`
+	}
+
+	if err := UnmarshalWithLegacyFloatStrings(doc, &legacy); err != nil || legacy.Value != "493" {
+		t.Fatalf("legacy integer = %#v, %v", legacy, err)
+	}
+	if err := Unmarshal(doc, &normal); err != nil || normal.Value != "755" {
+		t.Fatalf("normal integer = %#v, %v", normal, err)
+	}
+}
+
+func TestLegacyTaggedFloatCompatibility(t *testing.T) {
+	doc := []byte("value: !!float 012\n")
+	var legacy, normal struct {
+		Value string `json:"value"`
+	}
+	if err := UnmarshalWithLegacyFloatStrings(doc, &legacy); err != nil || legacy.Value != "10" {
+		t.Fatalf("legacy float = %#v, %v", legacy, err)
+	}
+	if err := Unmarshal(doc, &normal); err != nil || normal.Value != "12" {
+		t.Fatalf("normal float = %#v, %v", normal, err)
+	}
+}
+
 func TestFloat64StringPrecision(t *testing.T) {
 	var out struct {
 		Value string `json:"value"`
@@ -367,6 +444,71 @@ func TestSelfReferentialDestination(t *testing.T) {
 	}
 }
 
+func TestNestedSelfReferentialDestinations(t *testing.T) {
+	for _, decode := range []func([]byte, interface{}, ...JSONOpt) error{Unmarshal, UnmarshalStrict} {
+		var field interface{}
+		field = &field
+		items := []interface{}{nil}
+		items[0] = &items[0]
+		out := struct {
+			Field interface{}   `json:"field"`
+			Items []interface{} `json:"items"`
+		}{Field: &field, Items: items}
+		useNumber := func(d *json.Decoder) *json.Decoder { d.UseNumber(); return d }
+		if err := decode([]byte("field: {number: 2}\nitems: [3]"), &out, useNumber); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(field, map[string]interface{}{"number": json.Number("2")}) || items[0] != json.Number("3") {
+			t.Fatalf("field = %#v, item = %#v", field, items[0])
+		}
+		var shared interface{}
+		shared = &shared
+		aliases := [2]interface{}{&shared, &shared}
+		if err := decode([]byte("[value, value]"), &aliases); err != nil || shared != "value" {
+			t.Fatalf("shared self-reference = %T, %v", shared, err)
+		}
+	}
+}
+
+func TestSelfReferenceErrorAndNull(t *testing.T) {
+	var field interface{}
+	field = &field
+	out := struct {
+		Field interface{} `json:"field"`
+		Label string      `json:"label"`
+	}{Field: &field}
+	if err := UnmarshalStrict([]byte("field: value\nlabel: one\nLabel: two\n"), &out); err == nil || field != &field {
+		t.Fatalf("conversion error = %v, field = %T", err, field)
+	}
+	if err := UnmarshalStrict([]byte("field: value\nunknown: 1\n"), &out); err == nil {
+		t.Fatal("expected unknown field error")
+	}
+	if field != "value" {
+		t.Fatalf("decoded field = %#v", field)
+	}
+	field = &field
+	if err := Unmarshal([]byte("null"), &field); err != nil || field != nil {
+		t.Fatalf("null self-reference = %T, %v", field, err)
+	}
+}
+
+func TestSelfReferencePartialDecodeError(t *testing.T) {
+	var dst interface{}
+	dst = &dst
+	var ran bool
+	consume := func(d *json.Decoder) *json.Decoder {
+		ran = true
+		var got interface{}
+		if err := d.Decode(&got); err != nil || got != "value" {
+			t.Errorf("option decoded %#v, %v", got, err)
+		}
+		return d
+	}
+	if err := Unmarshal([]byte("value"), &dst, consume); !ran || !errors.Is(err, io.EOF) || dst != &dst {
+		t.Fatalf("decoder error = %v, destination = %T", err, dst)
+	}
+}
+
 func TestJSONToYAMLIntegerPrecision(t *testing.T) {
 	got, err := JSONToYAML([]byte(`{"id":9007199254740993}`))
 	if err != nil {
@@ -379,6 +521,17 @@ func TestJSONToYAMLIntegerPrecision(t *testing.T) {
 	id := reflect.ValueOf(decoded["id"])
 	if !id.IsValid() || (id.Kind() != reflect.Int && id.Kind() != reflect.Int64) || id.Int() != int64(9007199254740993) {
 		t.Fatalf("id = %#v (%T), want integer 9007199254740993", decoded["id"], decoded["id"])
+	}
+	got, err = JSONToYAML([]byte(`{"id":18446744073709551615}`))
+	if err != nil {
+		t.Fatalf("uint64 maximum = %q, %v", got, err)
+	}
+	decoded = nil
+	if err := goyaml.Unmarshal(got, &decoded); err != nil {
+		t.Fatalf("decode %q: %v", got, err)
+	}
+	if id, ok := decoded["id"].(uint64); !ok || id != ^uint64(0) {
+		t.Fatalf("maximum id = %#v (%T)", decoded["id"], decoded["id"])
 	}
 }
 
@@ -436,6 +589,77 @@ func TestStrictIntegerMapKeyTextUnmarshaler(t *testing.T) {
 	var out map[textIntegerKey]string
 	if err := UnmarshalStrict([]byte("'1': a\n'01': b\n"), &out); err != nil || len(out) != 2 {
 		t.Fatalf("custom key map = %#v, %v", out, err)
+	}
+}
+
+func TestJSONEmbeddedNamedStructField(t *testing.T) {
+	type child struct {
+		Value string `json:"value"`
+	}
+	type pointerChild struct {
+		Other string `json:"other"`
+	}
+	type pointerTarget struct {
+		Pointer *pointerChild `json:",embed"`
+	}
+	var value struct {
+		Child child `json:",embed"`
+	}
+	if err := Unmarshal([]byte("value: 42\n"), &value); err != nil {
+		t.Fatal(err)
+	}
+	want := ""
+	if jsonV2Enabled {
+		want = "42"
+	}
+	if value.Child.Value != want {
+		t.Fatalf("value = %#v, want %q", value, want)
+	}
+	var pointer pointerTarget
+	if err := Unmarshal([]byte("other: 42\n"), &pointer); err != nil {
+		t.Fatal(err)
+	}
+	if jsonV2Enabled {
+		if pointer.Pointer == nil || pointer.Pointer.Other != "42" {
+			t.Fatalf("pointer = %#v", pointer)
+		}
+	} else if pointer.Pointer != nil {
+		t.Fatalf("pointer = %#v, want nil", pointer)
+	}
+	var ordinary struct {
+		Child child `json:",embed"`
+	}
+	if err := Unmarshal([]byte("Child: {value: 42}\n"), &ordinary); err != nil {
+		t.Fatal(err)
+	}
+	want = "42"
+	if jsonV2Enabled {
+		want = ""
+	}
+	if ordinary.Child.Value != want {
+		t.Fatalf("ordinary field = %#v, want %q", ordinary, want)
+	}
+}
+
+var textMergeCalls int
+
+type normalizedMergeKey string
+
+func (key *normalizedMergeKey) UnmarshalText(text []byte) error {
+	textMergeCalls++
+	*key = normalizedMergeKey(strings.ToLower(string(text)))
+	return nil
+}
+
+func TestTextMapMergeUsesDecodedKeys(t *testing.T) {
+	for _, decode := range []func([]byte, interface{}, ...JSONOpt) error{Unmarshal, UnmarshalStrict} {
+		textMergeCalls = 0
+		var out map[normalizedMergeKey]string
+		err := decode([]byte("<<: {A: inherited, other: retained}\na: explicit\n"), &out)
+		want := map[normalizedMergeKey]string{"a": "explicit", "other": "retained"}
+		if err != nil || !reflect.DeepEqual(out, want) || textMergeCalls != 3 {
+			t.Fatalf("merged map = %#v, calls = %d, error = %v", out, textMergeCalls, err)
+		}
 	}
 }
 

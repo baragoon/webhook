@@ -2,6 +2,22 @@
 
 Hooks are defined as objects in the JSON or YAML hooks configuration file. Please note that in order to be considered valid, a hook object must contain the `id` and `execute-command` properties. All other properties are considered optional.
 
+Only the first document is loaded. Later input is not fully validated, though
+read-ahead may report errors beyond the first document.
+
+If a YAML file includes a `%YAML` version directive, only `%YAML 1.1` is
+accepted. Other explicit versions, including `%YAML 1.2`, are rejected.
+
+Quote numeric YAML values used in string fields to preserve their exact spelling.
+For an existing hook ID, quote the value previously served by its endpoint to
+keep that endpoint; quote the original YAML spelling only when intentionally
+changing the ID. Unquoted floating-point values retain legacy conversion,
+which can round large or precise values. Do not quote numeric fields such as
+HTTP status codes.
+
+For YAML merges (`<<`), resolve conflicting field names, including case
+variants, to an explicit value that preserves the previously served behavior.
+
 ## Properties (keys)
 
  * `id` - specifies the ID of your hook. This value is used to create the HTTP endpoint (http://yourserver:port/hooks/your-hook-id)

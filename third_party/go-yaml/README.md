@@ -14,19 +14,36 @@ Compatibility
 
 The yaml package supports most of YAML 1.1 and 1.2, including support for
 anchors, tags, map merging, etc. Unmarshal reads only the first document;
-use repeated calls to Decoder.Decode for multi-document streams. Base-60
-floats from YAML 1.1 are purposefully not supported since they're a poor
+later input is not fully validated, although read-ahead may report errors
+beyond that document. Use repeated calls to Decoder.Decode for multi-document
+streams. Base-60
+integers and floats from YAML 1.1 are not supported since they're a poor
 design and are gone in YAML 1.2.
-Documents after the first must start with an explicit `---` marker.
-Documents explicitly declaring `%YAML 1.2` are rejected by the parser.
+Documents after the first must start with an explicit `---` marker unless
+the preceding document ended with `...`.
+If a document has a `%YAML` version directive, only `%YAML 1.1` is accepted;
+all other explicit versions, including `%YAML 1.2`, are rejected.
+Multiline plain flow keys are accepted, as in YAML 1.2.2 Example 9.4, despite
+the specification's single-line restriction for implicit keys. They remain
+subject to the 1024-character key limit.
 For explicitly declared `%YAML 1.1` documents, `!!int` values must follow
-YAML 1.1 integer syntax; without a version directive, the compatibility
-fallback for decimal integers with leading zeroes is retained.
+YAML 1.1 integer syntax; without a version directive, explicitly tagged
+decimal integers with leading zeroes are parsed as decimal, while untagged
+integers retain the legacy compatibility behavior.
+`UnmarshalForJSONWithLegacyIntegers`, used by the hook loader, also preserves
+legacy base-zero parsing for explicitly tagged integers and legacy U+0085,
+U+2028, and U+2029 line-break handling in unversioned documents.
+For explicitly versioned YAML 1.1, directives before `%YAML 1.1` must use
+ASCII line breaks because the version is not yet known to the scanner.
+`MapSlice` decodes keys into ordinary Go values, which can discard YAML tags
+or spellings. Distinct source keys may therefore become identical and fail
+duplicate-key checks on re-encoding. This fork has no lossless document API.
 
 Installation and usage
 ----------------------
 
-The import path for the package is *go.yaml.in/yaml/v2*.
+The upstream import path is *go.yaml.in/yaml/v2*. This fork is included as
+`github.com/baragoon/webhook/third_party/go-yaml`.
 
 To install the upstream module from an existing Go module, run:
 
@@ -37,13 +54,18 @@ API documentation
 
 Upstream API documentation: <https://pkg.go.dev/go.yaml.in/yaml/v2>
 
-The local fork is incomplete until the follow-up staging changes are added,
-so it cannot be tested on its own yet. To test the application from the
-repository root in the meantime, run:
+The application uses this fork directly. From the repository root, run:
 
     go test ./...
 
-This command does not test the staged fork.
+This runs both the application's tests and the fork's tests.
+
+U+0085 is a line break in explicitly versioned YAML 1.1 documents; in
+unversioned documents it remains scalar or comment content.
+
+For an unversioned document followed by directives for another document,
+insert an explicit `...` document end before the directives. This is required
+even when the stream was previously interpreted as YAML 1.1.
 
 API stability
 -------------

@@ -65,18 +65,19 @@ func (l keyList) Less(i, j int) bool {
 				bi++
 			}
 			as, bs := i, i
-			for as < ai && ar[as] == '0' {
+			for as < ai && decimalDigit(ar[as]) == 0 {
 				as++
 			}
-			for bs < bi && br[bs] == '0' {
+			for bs < bi && decimalDigit(br[bs]) == 0 {
 				bs++
 			}
 			if ai-as != bi-bs {
 				return ai-as < bi-bs
 			}
 			for k := 0; k < ai-as; k++ {
-				if ar[as+k] != br[bs+k] {
-					return ar[as+k] < br[bs+k]
+				av, bv := decimalDigit(ar[as+k]), decimalDigit(br[bs+k])
+				if av != bv {
+					return av < bv
 				}
 			}
 			if ai != bi {
@@ -101,7 +102,24 @@ func (l keyList) Less(i, j int) bool {
 		}
 		return ar[i] < br[i]
 	}
-	return len(ar) < len(br)
+	if len(ar) != len(br) {
+		return len(ar) < len(br)
+	}
+	return a.String() < b.String()
+}
+
+func decimalDigit(r rune) int {
+	for _, rr := range unicode.Digit.R16 {
+		if r >= rune(rr.Lo) && r <= rune(rr.Hi) && (r-rune(rr.Lo))%rune(rr.Stride) == 0 {
+			return int((r-rune(rr.Lo))/rune(rr.Stride)) % 10
+		}
+	}
+	for _, rr := range unicode.Digit.R32 {
+		if r >= rune(rr.Lo) && r <= rune(rr.Hi) && (r-rune(rr.Lo))%rune(rr.Stride) == 0 {
+			return int((r-rune(rr.Lo))/rune(rr.Stride)) % 10
+		}
+	}
+	return -1
 }
 
 func compareIntegerFloatKeys(a, b reflect.Value) (int, bool) {

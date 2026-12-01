@@ -123,7 +123,7 @@ const (
 	yaml_DOCUMENT_END_TOKEN      // A DOCUMENT-END token.
 
 	yaml_BLOCK_SEQUENCE_START_TOKEN // A BLOCK-SEQUENCE-START token.
-	yaml_BLOCK_MAPPING_START_TOKEN  // A BLOCK-SEQUENCE-END token.
+	yaml_BLOCK_MAPPING_START_TOKEN  // A BLOCK-MAPPING-START token.
 	yaml_BLOCK_END_TOKEN            // A BLOCK-END token.
 
 	yaml_FLOW_SEQUENCE_START_TOKEN // A FLOW-SEQUENCE-START token.
@@ -136,10 +136,11 @@ const (
 	yaml_KEY_TOKEN         // A KEY token.
 	yaml_VALUE_TOKEN       // A VALUE token.
 
-	yaml_ALIAS_TOKEN  // An ALIAS token.
-	yaml_ANCHOR_TOKEN // An ANCHOR token.
-	yaml_TAG_TOKEN    // A TAG token.
-	yaml_SCALAR_TOKEN // A SCALAR token.
+	yaml_ALIAS_TOKEN              // An ALIAS token.
+	yaml_ANCHOR_TOKEN             // An ANCHOR token.
+	yaml_TAG_TOKEN                // A TAG token.
+	yaml_SCALAR_TOKEN             // A SCALAR token.
+	yaml_RESERVED_DIRECTIVE_TOKEN // A reserved directive.
 )
 
 func (tt yaml_token_type_t) String() string {
@@ -154,6 +155,8 @@ func (tt yaml_token_type_t) String() string {
 		return "yaml_VERSION_DIRECTIVE_TOKEN"
 	case yaml_TAG_DIRECTIVE_TOKEN:
 		return "yaml_TAG_DIRECTIVE_TOKEN"
+	case yaml_RESERVED_DIRECTIVE_TOKEN:
+		return "yaml_RESERVED_DIRECTIVE_TOKEN"
 	case yaml_DOCUMENT_START_TOKEN:
 		return "yaml_DOCUMENT_START_TOKEN"
 	case yaml_DOCUMENT_END_TOKEN:
@@ -411,6 +414,8 @@ type yaml_simple_key_t struct {
 	required     bool        // Is a simple key required?
 	token_number int         // The number of the token.
 	mark         yaml_mark_t // The position mark.
+	multiline    bool
+	end_line     int
 }
 
 // The states of the parser.
@@ -505,6 +510,16 @@ type yaml_alias_data_t struct {
 	mark   yaml_mark_t // The anchor mark.
 }
 
+type yaml_anchor_edge struct {
+	parent int
+	char   byte
+}
+
+type yaml_anchor_trie struct {
+	edges     map[yaml_anchor_edge]int
+	terminals []bool
+}
+
 // The parser structure.
 //
 // All members are internal. Manage the structure using the
@@ -531,14 +546,21 @@ type yaml_parser_t struct {
 
 	read_handler yaml_read_handler_t // Read handler.
 
-	input_reader           io.Reader // File input data.
-	input                  []byte    // String input data.
-	input_pos              int
-	read_error             error
-	last_token             yaml_token_type_t
-	pending_reader_problem string
-	pending_reader_offset  int
-	pending_reader_value   int
+	input_reader            io.Reader // File input data.
+	input                   []byte    // String input data.
+	input_pos               int
+	read_error              error
+	last_token              yaml_token_type_t
+	document_yaml11         bool
+	scanner_yaml11          bool
+	scanner_has_version     bool
+	scanner_legacy          bool
+	scanned_anchors         map[string]bool
+	scanned_anchor_trie     yaml_anchor_trie
+	pending_reader_problem  string
+	pending_reader_offset   int
+	pending_reader_value    int
+	reader_error_end_marker bool
 
 	eof bool // EOF flag
 
@@ -678,11 +700,12 @@ type yaml_emitter_t struct {
 	mapping_context    bool // Is it a mapping context?
 	simple_key_context bool // Is it a simple mapping key context?
 
-	line       int  // The current line.
-	column     int  // The current column.
-	whitespace bool // If the last character was a whitespace?
-	indention  bool // If the last character was an indentation character (' ', '-', '?', ':')?
-	open_ended bool // If an explicit document end is required?
+	line                  int  // The current line.
+	column                int  // The current column.
+	whitespace            bool // If the last character was a whitespace?
+	indention             bool // If the last character was an indentation character (' ', '-', '?', ':')?
+	open_ended            bool // If an explicit document end is required?
+	implicit_document_end bool
 
 	// Anchor analysis.
 	anchor_data struct {

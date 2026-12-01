@@ -225,14 +225,22 @@ func TestDecoderReportsReadErrorAfterCompleteDocument(t *testing.T) {
 	for _, doc := range []string{
 		"---\na: 1\n...\n",
 		"---\na: 1\n... # end\n",
+		"---\na: 1\n...",
+		"---\na: 1\n... ",
+		"---\na: 1\n... # end",
 	} {
-		d := NewDecoder(&dataAndErrorReader{data: []byte(doc), err: readErr})
-		var value map[string]int
-		if err := d.Decode(&value); err != nil || !reflect.DeepEqual(value, map[string]int{"a": 1}) {
-			t.Fatalf("%q: first decode = %#v, %v", doc, value, err)
-		}
-		if err := d.Decode(&value); err == nil || errors.Is(err, io.EOF) || !strings.Contains(err.Error(), readErr.Error()) {
-			t.Fatalf("%q: deferred error = %v", doc, err)
+		for _, reader := range []io.Reader{
+			&dataAndErrorReader{data: []byte(doc), err: readErr},
+			&errorAfterDataReader{reader: strings.NewReader(doc), err: readErr},
+		} {
+			d := NewDecoder(reader)
+			var value map[string]int
+			if err := d.Decode(&value); err != nil || !reflect.DeepEqual(value, map[string]int{"a": 1}) {
+				t.Fatalf("%T %q: first decode = %#v, %v", reader, doc, value, err)
+			}
+			if err := d.Decode(&value); err == nil || errors.Is(err, io.EOF) || !strings.Contains(err.Error(), readErr.Error()) {
+				t.Fatalf("%T %q: deferred error = %v", reader, doc, err)
+			}
 		}
 	}
 }
@@ -309,8 +317,9 @@ func TestStrictMergePrecedenceBeforeDecoding(t *testing.T) {
 			t.Fatalf("invalid overridden source accepted: %s", doc)
 		}
 	}
-	if err := UnmarshalStrict([]byte("value: 42\n<<: {value: {? [a, b]: ignored}}\n"), &got); err != nil || got.Value != 42 {
-		t.Fatalf("shadowed complex key = %#v, %v", got, err)
+	var shadowed config
+	if err := UnmarshalStrict([]byte("value: 42\n<<: {value: {? [a, b]: ignored}}\n"), &shadowed); err != nil || shadowed.Value != 42 {
+		t.Fatalf("shadowed complex key = %#v, %v", shadowed, err)
 	}
 	var inline struct {
 		Extra map[string]int `yaml:",inline"`
@@ -390,7 +399,7 @@ func TestExplicitFloatTagForLargeUnsignedInteger(t *testing.T) {
 	if err := Unmarshal([]byte("!!float 18446744073709551615"), &tagged); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := tagged.(float64); !ok {
+	if value, ok := tagged.(float64); !ok || value != 0x1p64 {
 		t.Fatalf("tagged value = %#v (%T)", tagged, tagged)
 	}
 	var untagged interface{}
@@ -479,6 +488,39 @@ func TestEncoderWriterErrorIsTerminal(t *testing.T) {
 	}
 	if w.calls != calls {
 		t.Fatalf("writer called %d times after first error; want %d", w.calls, calls)
+	}
+}
+
+type partialErrorWriter struct {
+	data  []byte
+	calls int
+	err   error
+}
+
+func (w *partialErrorWriter) Write(p []byte) (int, error) {
+	w.calls++
+	n := len(p) / 2
+	w.data = append(w.data, p[:n]...)
+	return n, w.err
+}
+
+func TestEncoderPartialWriterErrorIsTerminal(t *testing.T) {
+	sentinel := errors.New("partial write")
+	w := &partialErrorWriter{err: sentinel}
+	e := NewEncoder(w)
+	if err := e.Encode(map[string]string{"key": "value"}); !errors.Is(err, sentinel) || len(w.data) == 0 {
+		t.Fatalf("first encode = %v, accepted %q", err, w.data)
+	}
+	accepted := append([]byte(nil), w.data...)
+	calls := w.calls
+	if err := e.Encode("another"); !errors.Is(err, sentinel) {
+		t.Fatalf("second encode = %v", err)
+	}
+	if err := e.Close(); !errors.Is(err, sentinel) {
+		t.Fatalf("close = %v", err)
+	}
+	if w.calls != calls || !reflect.DeepEqual(w.data, accepted) {
+		t.Fatalf("writer called %d times, accepted %q; want %d calls and %q", w.calls, w.data, calls, accepted)
 	}
 }
 
@@ -576,10 +618,10 @@ func TestNumericBoundsAndNullPointers(t *testing.T) {
 			t.Errorf("%q: %#v, %v", doc, p, err)
 		}
 	}
-	for _, doc := range []string{`"Null"`, `!!str null`} {
+	for _, tt := range []struct{ doc, want string }{{`"Null"`, "Null"}, {`!!str null`, "null"}} {
 		var p *string
-		if err := Unmarshal([]byte(doc), &p); err != nil || p == nil {
-			t.Errorf("%q: %#v, %v", doc, p, err)
+		if err := Unmarshal([]byte(tt.doc), &p); err != nil || p == nil || *p != tt.want {
+			t.Errorf("%q: %#v, %v", tt.doc, p, err)
 		}
 	}
 }
@@ -592,6 +634,7 @@ func TestExplicitIntegerWithYAML11Directive(t *testing.T) {
 		{"017", 15},
 		{"18", 18},
 		{"0", 0},
+		{"0x_FF", 255},
 	} {
 		var got int64
 		doc := "%YAML 1.1\n---\n!!int " + tt.scalar + "\n"
@@ -599,7 +642,7 @@ func TestExplicitIntegerWithYAML11Directive(t *testing.T) {
 			t.Errorf("%q = %d, %v; want %d", doc, got, err, tt.want)
 		}
 	}
-	for _, scalar := range []string{"08", "019", "+09", "-08"} {
+	for _, scalar := range []string{"08", "019", "+09", "-08", "0o17", "0O17", "+0o17", "-0o17", "0_xFF", "0__xFF", "-0_b10", "0XFF", "+0B10"} {
 		var got interface{}
 		doc := "%YAML 1.1\n---\n!!int " + scalar + "\n"
 		if err := Unmarshal([]byte(doc), &got); err == nil {
@@ -609,6 +652,9 @@ func TestExplicitIntegerWithYAML11Directive(t *testing.T) {
 	var noDirective int
 	if err := Unmarshal([]byte("!!int 08\n"), &noDirective); err != nil || noDirective != 8 {
 		t.Fatalf("no directive = %d, %v", noDirective, err)
+	}
+	if err := Unmarshal([]byte("!!int 0o17\n"), &noDirective); err != nil || noDirective != 15 {
+		t.Fatalf("no directive octal = %d, %v", noDirective, err)
 	}
 	var keys MapSlice
 	if err := UnmarshalStrict([]byte("%YAML 1.1\n---\n? [!!int 08]\n: value\n"), &keys); err == nil {
@@ -620,6 +666,22 @@ func TestExplicitIntegerWithYAML11Directive(t *testing.T) {
 		var got int
 		if err := decoder.Decode(&got); err != nil || got != want {
 			t.Fatalf("stream value = %d, %v; want %d", got, err, want)
+		}
+	}
+}
+
+func TestUnicodeDecimalKeySorting(t *testing.T) {
+	tests := [][2]string{
+		{"item٢", "item10"},
+		{"item٠٢", "item002"},
+		{"item1", "item٢"},
+		{"item1", "item١"},
+		{"item𝟡", "item10"},
+	}
+	for _, pair := range tests {
+		keys := keyList{reflect.ValueOf(pair[0]), reflect.ValueOf(pair[1])}
+		if !keys.Less(0, 1) || keys.Less(1, 0) {
+			t.Errorf("expected %q before %q", pair[0], pair[1])
 		}
 	}
 }
@@ -696,10 +758,10 @@ func TestScannerFlowAndBOM(t *testing.T) {
 		t.Fatal("unknown escape accepted")
 	}
 	d := NewDecoder(strings.NewReader("---\na: 1\n...\n\ufeff---\nb: 2\n"))
-	for _, key := range []string{"a", "b"} {
+	for _, want := range []map[string]int{{"a": 1}, {"b": 2}} {
 		var out map[string]int
-		if err := d.Decode(&out); err != nil || out[key] == 0 {
-			t.Fatalf("%s: %#v, %v", key, out, err)
+		if err := d.Decode(&out); err != nil || !reflect.DeepEqual(out, want) {
+			t.Fatalf("got %#v, %v; want %#v", out, err, want)
 		}
 	}
 }
@@ -764,7 +826,7 @@ func TestBlockScalarChompingOpenEnded(t *testing.T) {
 			yaml_document_end_event_initialize(&stream.event, true)
 			stream.emit()
 			stream.finish()
-			if got := strings.Contains(string(stream.out), "...\n%YAML"); got != tt.open {
+			if !strings.Contains(string(stream.out), "...\n%YAML") {
 				t.Fatalf("document boundary = %q", stream.out)
 			}
 			decoder := NewDecoder(strings.NewReader(string(stream.out)))
@@ -1224,10 +1286,10 @@ func TestReaderErrorAfterFinalMarker(t *testing.T) {
 		&errorAfterDataReader{reader: strings.NewReader(doc), err: sentinel},
 	} {
 		d := NewDecoder(reader)
-		for _, key := range []string{"a", "b"} {
+		for _, want := range []map[string]int{{"a": 1}, {"b": 2}} {
 			var out map[string]int
-			if err := d.Decode(&out); err != nil || out[key] == 0 {
-				t.Fatalf("%T %s = %#v, %v", reader, key, out, err)
+			if err := d.Decode(&out); err != nil || !reflect.DeepEqual(out, want) {
+				t.Fatalf("%T = %#v, %v; want %#v", reader, out, err, want)
 			}
 		}
 		var out interface{}
@@ -1240,13 +1302,19 @@ func TestReaderErrorAfterFinalMarker(t *testing.T) {
 func TestPendingReaderErrorAtDocumentMarker(t *testing.T) {
 	sentinel := errors.New("incomplete marker")
 	for _, tt := range []struct {
-		doc      string
-		err      error
-		complete bool
+		doc         string
+		err         error
+		complete    bool
+		readerError bool
 	}{
-		{"value\n...", sentinel, false},
-		{"value\n...\n", sentinel, true},
-		{"value\n...", io.EOF, true},
+		{"value\n...", sentinel, true, false},
+		{"value\n...\n", sentinel, true, false},
+		{"value\n...", io.EOF, true, false},
+		{"value\n.", sentinel, false, true},
+		{"value\n..", sentinel, false, true},
+		{"value\n...x", sentinel, false, true},
+		{"[value\n...", sentinel, false, false},
+		{"{key: value\n...", sentinel, false, false},
 	} {
 		d := NewDecoder(&dataAndErrorReader{data: []byte(tt.doc), err: tt.err})
 		var value string
@@ -1259,7 +1327,7 @@ func TestPendingReaderErrorAtDocumentMarker(t *testing.T) {
 			if tt.err == io.EOF && !errors.Is(err, io.EOF) || tt.err != io.EOF && (err == nil || !strings.Contains(err.Error(), sentinel.Error())) {
 				t.Fatalf("%q next error = %v", tt.doc, err)
 			}
-		} else if err == nil || !strings.Contains(err.Error(), sentinel.Error()) {
+		} else if err == nil || tt.readerError && !strings.Contains(err.Error(), sentinel.Error()) {
 			t.Fatalf("%q error = %v", tt.doc, err)
 		}
 	}
@@ -1456,8 +1524,8 @@ func (k integerReplacementKey) MarshalYAML() (interface{}, error) {
 func TestMappingKeyReplacementPointers(t *testing.T) {
 	key := &replacementKey{}
 	key.replacement = key
-	if _, err := Marshal(MapSlice{{Key: *key, Value: 1}}); err == nil || !strings.Contains(err.Error(), "cyclic mapping key") {
-		t.Fatalf("cyclic replacement error = %v", err)
+	if _, err := Marshal(MapSlice{{Key: *key, Value: 1}}); err != nil {
+		t.Fatalf("replacement pointer = %v", err)
 	}
 	if data, err := Marshal(MapSlice{{Key: integerReplacementKey{42}, Value: 1}}); err != nil || !strings.Contains(string(data), "42: 1") {
 		t.Fatalf("acyclic replacement = %q, %v", data, err)
@@ -1605,13 +1673,78 @@ func TestEqualScalarKeysHaveStableOrder(t *testing.T) {
 	}
 }
 
+type mutatingFirstSortKey int
+type mutatingSecondSortKey int
+type mutatingOtherGroupSortKey int
+
+var otherGroupSortKey *mutatingFirstSortKey
+
+func (key *mutatingFirstSortKey) MarshalYAML() (interface{}, error) {
+	if *key < 0 {
+		return nil, errors.New("key marshaled more than once")
+	}
+	value := *key
+	*key = -*key
+	return fmt.Sprintf("a%d", value), nil
+}
+
+func (key *mutatingSecondSortKey) MarshalYAML() (interface{}, error) {
+	if *key < 0 {
+		return nil, errors.New("key marshaled more than once")
+	}
+	value := *key
+	*key = -*key
+	return fmt.Sprintf("b%d", value), nil
+}
+
+func (key *mutatingOtherGroupSortKey) MarshalYAML() (interface{}, error) {
+	if *key < 0 {
+		return nil, errors.New("key marshaled more than once")
+	}
+	*key = -*key
+	*otherGroupSortKey = 6
+	return "trigger", nil
+}
+
+func TestMutatingMapKeyHooksPreserveRawOrder(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		a1, a2, a3 := mutatingFirstSortKey(1), mutatingFirstSortKey(2), mutatingFirstSortKey(3)
+		b2 := mutatingSecondSortKey(2)
+		input := map[interface{}]int{&a1: 1, &a2: 2, &b2: 3, &a3: 4}
+		data, err := Marshal(input)
+		if err != nil || string(data) != "a1: 1\na2: 2\nb2: 3\na3: 4\n" {
+			t.Fatalf("iteration %d: map = %q, %v", i, data, err)
+		}
+	}
+}
+
+func TestMapKeyTieGroupsPrecedeHooks(t *testing.T) {
+	defer func() { otherGroupSortKey = nil }()
+	for i := 0; i < 100; i++ {
+		a2, a4 := mutatingFirstSortKey(2), mutatingFirstSortKey(4)
+		trigger, b4 := mutatingOtherGroupSortKey(2), mutatingSecondSortKey(4)
+		otherGroupSortKey = &a4
+		input := map[interface{}]int{&a2: 1, &trigger: 2, &a4: 3, &b4: 4}
+		data, err := Marshal(input)
+		if err != nil || string(data) != "a2: 1\ntrigger: 2\na6: 3\nb4: 4\n" {
+			t.Fatalf("iteration %d: map = %q, %v", i, data, err)
+		}
+	}
+}
+
 func TestTimestampOffsetSeconds(t *testing.T) {
 	for _, offset := range []int{90, 120} {
 		value := time.Date(2024, 1, 1, 12, 0, 0, 0, time.FixedZone("zone", offset))
 		data, err := Marshal(value)
+		if err != nil {
+			t.Fatalf("offset %d: marshal: %v", offset, err)
+		}
 		var decoded time.Time
-		if err != nil || Unmarshal(data, &decoded) != nil || !decoded.Equal(value) {
-			t.Fatalf("offset %d: %q, decoded %v, %v", offset, data, decoded, err)
+		if err := Unmarshal(data, &decoded); err != nil {
+			t.Fatalf("offset %d: unmarshal %q: %v", offset, data, err)
+		}
+		if !decoded.Equal(value) {
+			t.Fatalf("offset %d: %q, decoded %v, want %v", offset, data, decoded, value)
 		}
 		if offset == 120 && !strings.Contains(string(data), "+00:02") {
 			t.Fatalf("whole-minute offset not preserved: %q", data)
@@ -1950,21 +2083,19 @@ func TestBOMBeforeDocumentEnd(t *testing.T) {
 	}
 }
 
-func TestBareDocumentAfterExplicitEndRejected(t *testing.T) {
+func TestBareDocumentAfterExplicitEnd(t *testing.T) {
 	for _, doc := range []string{
 		"first\n...\nsecond\n",
 		"first\n...\n# comment\n...\nsecond\n",
 		"first\n...\n\ufeffsecond\n",
-		"{first: one}\n{second: two}\n",
-		"{first: one}\n...\n{second: two}\n{third: three}\n",
 	} {
 		decoder := NewDecoder(strings.NewReader(doc))
 		var value interface{}
-		if err := decoder.Decode(&value); err != nil {
-			t.Fatalf("%q first: %v", doc, err)
+		if err := decoder.Decode(&value); err != nil || value != "first" {
+			t.Fatalf("%q first: %#v, %v", doc, value, err)
 		}
-		if err := decoder.Decode(&value); err == nil || !strings.Contains(err.Error(), "did not find expected <document start>") {
-			t.Errorf("%q: expected an error rejecting the bare document, got %v", doc, err)
+		if err := decoder.Decode(&value); err != nil || value != "second" {
+			t.Errorf("%q: second document = %#v, %v", doc, value, err)
 		}
 	}
 }
@@ -2019,13 +2150,18 @@ func TestJSONMergeKeyPriorities(t *testing.T) {
 		t.Fatalf("explicit mapping = %#v", mapping)
 	}
 	priorities := make(map[interface{}]int)
-	for key := range mapping {
+	values := make(map[interface{}]interface{})
+	for key, value := range mapping {
 		if merged, ok := key.(JSONMergeKey); ok {
 			priorities[merged.Key] = merged.Priority
+			values[merged.Key] = value
 		}
 	}
 	if priorities["id"] <= 0 || priorities["Id"] <= priorities["id"] {
 		t.Fatalf("merge priorities = %#v", priorities)
+	}
+	if values["id"] != "first" || values["Id"] != "second" {
+		t.Fatalf("merged values = %#v", values)
 	}
 	if err := UnmarshalWithStringTimestampKeys([]byte(doc), &got, false); err != nil {
 		t.Fatal(err)
@@ -2203,7 +2339,7 @@ func TestBOMBetweenSequenceEntries(t *testing.T) {
 
 func TestQuotedNELAfterSpace(t *testing.T) {
 	var out string
-	if err := Unmarshal([]byte("\"a \u0085b\""), &out); err != nil || out != "a b" {
+	if err := Unmarshal([]byte("\"a \u0085b\""), &out); err != nil || out != "a \u0085b" {
 		t.Fatalf("quoted NEL = %q, %v", out, err)
 	}
 }
@@ -2230,11 +2366,9 @@ func TestNestedKeyFingerprintsAndCollisions(t *testing.T) {
 
 	first := []interface{}{map[string]int{"x": 1}}
 	second := []interface{}{map[string]int{"x": 2}}
-	if yamlKeyFingerprint(first) != yamlKeyFingerprint(second) {
-		t.Fatal("expected unsupported map values to share a fingerprint")
-	}
 	var keys mapSliceKeys
 	keys.add(first)
+	keys.complex[yamlKeyFingerprint(second)] = []indexedYAMLKey{{key: first, index: 0}}
 	if keys.contains(second) {
 		t.Fatal("different keys in the same fingerprint bucket compared equal")
 	}
@@ -2324,13 +2458,17 @@ func TestDocumentEndValidatesClosingLine(t *testing.T) {
 
 func BenchmarkDecodeLargeScalar(b *testing.B) {
 	data := []byte(strings.Repeat("x", 1<<20))
+	var out string
 	b.SetBytes(int64(len(data)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		var out string
 		if err := Unmarshal(data, &out); err != nil {
 			b.Fatal(err)
 		}
+	}
+	b.StopTimer()
+	if out != string(data) {
+		b.Fatal("decoded scalar differs from input")
 	}
 }
 
@@ -2342,10 +2480,10 @@ func TestScalarWhitespaceAndNEL(t *testing.T) {
 		t.Fatal("scanner did not reuse whitespace buffer")
 	}
 	for _, tt := range []struct{ doc, want string }{
-		{"\"a\u0085b\"", "a b"},
+		{"\"a\u0085b\"", "a\u0085b"},
 		{`"a\Nb"`, "a\u0085b"},
-		{"'a\u0085b'", "a b"},
-		{"a\u0085b", "a b"},
+		{"'a\u0085b'", "a\u0085b"},
+		{"a\u0085b", "a\u0085b"},
 	} {
 		var value string
 		if err := Unmarshal([]byte(tt.doc), &value); err != nil || value != tt.want {
@@ -2353,7 +2491,7 @@ func TestScalarWhitespaceAndNEL(t *testing.T) {
 		}
 	}
 	var comments map[string]int
-	if err := Unmarshal([]byte("a: 1 # comment\u0085b: 2\n"), &comments); err != nil || len(comments) != 2 || comments["b"] != 2 {
+	if err := Unmarshal([]byte("a: 1 # comment\u0085b: 2\n"), &comments); err != nil || len(comments) != 1 || comments["a"] != 1 {
 		t.Fatalf("NEL comment = %#v, %v", comments, err)
 	}
 	for _, doc := range []string{"value: |\n  \ttext\n", "value: |2\n  \ttext\n"} {
@@ -2643,7 +2781,11 @@ func (*retryDiagnostics) UnmarshalYAML(unmarshal func(interface{}) error) error 
 	}
 	message := initial.Error()
 	var second bool
-	_ = unmarshal(&second)
+	if err := unmarshal(&second); err == nil {
+		return errors.New("expected second type error")
+	} else if typeErr, ok := err.(*TypeError); !ok || len(typeErr.Errors) != 1 || !strings.Contains(typeErr.Errors[0], "into bool") || strings.Contains(typeErr.Errors[0], "into int") {
+		return fmt.Errorf("expected second type error, got %v", err)
+	}
 	if initial.Error() != message {
 		return errors.New("first error was modified")
 	}

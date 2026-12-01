@@ -1,6 +1,8 @@
 // Modified in the webhook project.
 package yaml
 
+import "bytes"
+
 // The parser implements the following grammar:
 //
 // stream               ::= STREAM-START implicit_document? explicit_document* STREAM-END
@@ -217,14 +219,20 @@ func yaml_parser_parse_document_start(parser *yaml_parser_t, event *yaml_event_t
 		}
 	}
 
+	if !implicit && !parser.document_yaml11 && (token.typ == yaml_VERSION_DIRECTIVE_TOKEN || token.typ == yaml_TAG_DIRECTIVE_TOKEN || token.typ == yaml_RESERVED_DIRECTIVE_TOKEN) {
+		return yaml_parser_set_parser_error(parser, "directives require an explicit document end", token.start_mark)
+	}
+
 	if implicit && token.typ != yaml_VERSION_DIRECTIVE_TOKEN &&
 		token.typ != yaml_TAG_DIRECTIVE_TOKEN &&
+		token.typ != yaml_RESERVED_DIRECTIVE_TOKEN &&
 		token.typ != yaml_DOCUMENT_START_TOKEN &&
 		token.typ != yaml_STREAM_END_TOKEN {
 		// Parse an implicit document.
 		if !yaml_parser_process_directives(parser, nil, nil) {
 			return false
 		}
+		parser.document_yaml11 = false
 		parser.states = append(parser.states, yaml_PARSE_DOCUMENT_END_STATE)
 		parser.state = yaml_PARSE_BLOCK_NODE_STATE
 
@@ -243,6 +251,7 @@ func yaml_parser_parse_document_start(parser *yaml_parser_t, event *yaml_event_t
 		if !yaml_parser_process_directives(parser, &version_directive, &tag_directives) {
 			return false
 		}
+		parser.document_yaml11 = version_directive != nil && version_directive.major == 1 && version_directive.minor == 1
 		token = peek_token(parser)
 		if token == nil {
 			return false
@@ -291,6 +300,7 @@ func yaml_parser_parse_document_content(parser *yaml_parser_t, event *yaml_event
 	}
 	if token.typ == yaml_VERSION_DIRECTIVE_TOKEN ||
 		token.typ == yaml_TAG_DIRECTIVE_TOKEN ||
+		token.typ == yaml_RESERVED_DIRECTIVE_TOKEN ||
 		token.typ == yaml_DOCUMENT_START_TOKEN ||
 		token.typ == yaml_DOCUMENT_END_TOKEN ||
 		token.typ == yaml_STREAM_END_TOKEN {
@@ -327,6 +337,9 @@ func yaml_parser_parse_document_end(parser *yaml_parser_t, event *yaml_event_t) 
 	parser.tag_directives_by_handle = nil
 
 	parser.state = yaml_PARSE_DOCUMENT_START_STATE
+	if !implicit {
+		parser.state = yaml_PARSE_IMPLICIT_DOCUMENT_START_STATE
+	}
 	*event = yaml_event_t{
 		typ:        yaml_DOCUMENT_END_EVENT,
 		start_mark: start_mark,
@@ -451,6 +464,9 @@ func yaml_parser_parse_node(parser *yaml_parser_t, event *yaml_event_t, block, i
 		} else {
 			if i, ok := parser.tag_directives_by_handle[string(tag_handle)]; ok {
 				tag = append([]byte(nil), parser.tag_directives[i].prefix...)
+				if parser.document_yaml11 && string(tag_handle) == "!" {
+					tag_suffix = bytes.ReplaceAll(tag_suffix, []byte("%21"), []byte("!"))
+				}
 				tag = append(tag, tag_suffix...)
 			}
 			if len(tag) == 0 {
@@ -1046,7 +1062,7 @@ func yaml_parser_process_directives(parser *yaml_parser_t,
 		return false
 	}
 
-	for token.typ == yaml_VERSION_DIRECTIVE_TOKEN || token.typ == yaml_TAG_DIRECTIVE_TOKEN {
+	for token.typ == yaml_VERSION_DIRECTIVE_TOKEN || token.typ == yaml_TAG_DIRECTIVE_TOKEN || token.typ == yaml_RESERVED_DIRECTIVE_TOKEN {
 		switch token.typ {
 		case yaml_VERSION_DIRECTIVE_TOKEN:
 			if version_directive != nil {

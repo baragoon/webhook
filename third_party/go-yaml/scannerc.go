@@ -44,8 +44,8 @@ import (
 //      BLOCK-END                       # Indentation decrease.
 //      FLOW-SEQUENCE-START             # '['
 //      FLOW-SEQUENCE-END               # ']'
-//      BLOCK-SEQUENCE-START            # '{'
-//      BLOCK-SEQUENCE-END              # '}'
+//      FLOW-MAPPING-START              # '{'
+//      FLOW-MAPPING-END                # '}'
 //      BLOCK-ENTRY                     # '-'
 //      FLOW-ENTRY                      # ','
 //      KEY                             # '?' or nothing (simple keys).
@@ -481,6 +481,20 @@ import (
 //      BLOCK-END
 //
 
+func scanner_break(parser *yaml_parser_t, b []byte, i int) bool {
+	return is_break(b, i) || parser.scanner_yaml11 &&
+		(i+1 < len(b) && b[i] == 0xc2 && b[i+1] == 0x85 ||
+			i+2 < len(b) && b[i] == 0xe2 && b[i+1] == 0x80 && (b[i+2] == 0xa8 || b[i+2] == 0xa9))
+}
+
+func scanner_breakz(parser *yaml_parser_t, b []byte, i int) bool {
+	return scanner_break(parser, b, i) || is_z(b, i)
+}
+
+func scanner_blankz(parser *yaml_parser_t, b []byte, i int) bool {
+	return is_blank(b, i) || scanner_breakz(parser, b, i)
+}
+
 // Advance the buffer pointer.
 func skip(parser *yaml_parser_t) {
 	parser.mark.index++
@@ -496,7 +510,7 @@ func skip_line(parser *yaml_parser_t) {
 		parser.mark.line++
 		parser.unread -= 2
 		parser.buffer_pos += 2
-	} else if is_break(parser.buffer, parser.buffer_pos) {
+	} else if scanner_break(parser, parser.buffer, parser.buffer_pos) {
 		parser.mark.index++
 		parser.mark.column = 0
 		parser.mark.line++
@@ -543,12 +557,11 @@ func read_line(parser *yaml_parser_t, s []byte) []byte {
 		// CR|LF . LF
 		s = append(s, '\n')
 		parser.buffer_pos += 1
-	case buf[pos] == '\xC2' && buf[pos+1] == '\x85':
+	case parser.scanner_yaml11 && buf[pos] == 0xc2 && pos+1 < len(buf) && buf[pos+1] == 0x85:
 		s = append(s, '\n')
 		parser.buffer_pos += 2
-	case buf[pos] == '\xE2' && buf[pos+1] == '\x80' && (buf[pos+2] == '\xA8' || buf[pos+2] == '\xA9'):
-		// LS|PS . LS|PS
-		s = append(s, buf[parser.buffer_pos:pos+3]...)
+	case parser.scanner_yaml11 && buf[pos] == 0xe2 && pos+2 < len(buf) && buf[pos+1] == 0x80 && (buf[pos+2] == 0xa8 || buf[pos+2] == 0xa9):
+		s = append(s, buf[pos:pos+3]...)
 		parser.buffer_pos += 3
 	default:
 		return s
@@ -648,12 +661,12 @@ func yaml_parser_fetch_next_token(parser *yaml_parser_t) bool {
 	pos := parser.buffer_pos
 
 	// Is it the document start indicator?
-	if parser.mark.column == 0 && buf[pos] == '-' && buf[pos+1] == '-' && buf[pos+2] == '-' && is_blankz(buf, pos+3) {
+	if parser.mark.column == 0 && buf[pos] == '-' && buf[pos+1] == '-' && buf[pos+2] == '-' && scanner_blankz(parser, buf, pos+3) {
 		return yaml_parser_fetch_document_indicator(parser, yaml_DOCUMENT_START_TOKEN)
 	}
 
 	// Is it the document end indicator?
-	if parser.mark.column == 0 && buf[pos] == '.' && buf[pos+1] == '.' && buf[pos+2] == '.' && is_blankz(buf, pos+3) {
+	if parser.mark.column == 0 && buf[pos] == '.' && buf[pos+1] == '.' && buf[pos+2] == '.' && scanner_blankz(parser, buf, pos+3) {
 		return yaml_parser_fetch_document_indicator(parser, yaml_DOCUMENT_END_TOKEN)
 	}
 
@@ -685,18 +698,18 @@ func yaml_parser_fetch_next_token(parser *yaml_parser_t) bool {
 	}
 
 	// Is it the block entry indicator?
-	if parser.buffer[parser.buffer_pos] == '-' && is_blankz(parser.buffer, parser.buffer_pos+1) {
+	if parser.buffer[parser.buffer_pos] == '-' && scanner_blankz(parser, parser.buffer, parser.buffer_pos+1) {
 		return yaml_parser_fetch_block_entry(parser)
 	}
 
 	// Is it the key indicator?
-	if parser.buffer[parser.buffer_pos] == '?' && (is_blankz(parser.buffer, parser.buffer_pos+1) ||
+	if parser.buffer[parser.buffer_pos] == '?' && (scanner_blankz(parser, parser.buffer, parser.buffer_pos+1) ||
 		parser.flow_level > 0 && is_flow_delimiter(parser.buffer[parser.buffer_pos+1])) {
 		return yaml_parser_fetch_key(parser)
 	}
 
 	// Is it the value indicator?
-	if parser.buffer[parser.buffer_pos] == ':' && (is_blankz(parser.buffer, parser.buffer_pos+1) ||
+	if parser.buffer[parser.buffer_pos] == ':' && (scanner_blankz(parser, parser.buffer, parser.buffer_pos+1) ||
 		parser.flow_level > 0 && (is_flow_delimiter(parser.buffer[parser.buffer_pos+1]) || flowNodeBeforeColon(parser.last_token))) {
 		return yaml_parser_fetch_value(parser)
 	}
@@ -756,7 +769,7 @@ func yaml_parser_fetch_next_token(parser *yaml_parser_t) bool {
 	//switch parser.buffer[parser.buffer_pos] {
 	//case '-', '?', ':', ',', '?', '-', ',', ':', ']', '[', '}', '{', '&', '#', '!', '*', '>', '|', '"', '\'', '@', '%', '-', '`':
 	//}
-	if !(is_blankz(parser.buffer, parser.buffer_pos) || parser.buffer[parser.buffer_pos] == '-' ||
+	if !(scanner_blankz(parser, parser.buffer, parser.buffer_pos) || parser.buffer[parser.buffer_pos] == '-' ||
 		parser.buffer[parser.buffer_pos] == '?' || parser.buffer[parser.buffer_pos] == ':' ||
 		parser.buffer[parser.buffer_pos] == ',' || parser.buffer[parser.buffer_pos] == '[' ||
 		parser.buffer[parser.buffer_pos] == ']' || parser.buffer[parser.buffer_pos] == '{' ||
@@ -768,7 +781,7 @@ func yaml_parser_fetch_next_token(parser *yaml_parser_t) bool {
 		parser.buffer[parser.buffer_pos] == '@' || parser.buffer[parser.buffer_pos] == '`') ||
 		(parser.buffer[parser.buffer_pos] == '-' && !is_blank(parser.buffer, parser.buffer_pos+1)) ||
 		((parser.buffer[parser.buffer_pos] == '?' || parser.buffer[parser.buffer_pos] == ':') &&
-			!is_blankz(parser.buffer, parser.buffer_pos+1)) {
+			!scanner_blankz(parser, parser.buffer, parser.buffer_pos+1)) {
 		return yaml_parser_fetch_plain_scalar(parser)
 	}
 
@@ -799,8 +812,11 @@ func yaml_simple_key_is_valid(parser *yaml_parser_t, simple_key *yaml_simple_key
 	//     lookahead required, the “:” indicator must appear at most 1024
 	//     Unicode characters beyond the start of the key. In addition, the key
 	//     is restricted to a single line."
+	// YAML 1.2.2 Example 9.4 also uses a multiline plain flow key.
 	//
-	if simple_key.mark.line < parser.mark.line || simple_key.mark.index+1024 < parser.mark.index {
+	multilineExpired := simple_key.mark.line < parser.mark.line &&
+		(!simple_key.multiline || parser.mark.line > simple_key.end_line)
+	if multilineExpired || simple_key.mark.index+1024 < parser.mark.index {
 		// Check if the potential simple key to be removed is required.
 		if simple_key.required {
 			return false, yaml_parser_set_scanner_error(parser,
@@ -1038,12 +1054,22 @@ func yaml_parser_fetch_directive(parser *yaml_parser_t) bool {
 		return false
 	}
 	// Append the token to the queue.
-	yaml_insert_token(parser, -1, &token)
+	if token.typ != yaml_NO_TOKEN {
+		yaml_insert_token(parser, -1, &token)
+	}
 	return true
 }
 
 // Produce the DOCUMENT-START or DOCUMENT-END token.
 func yaml_parser_fetch_document_indicator(parser *yaml_parser_t, typ yaml_token_type_t) bool {
+	parser.scanned_anchors = nil
+	parser.scanned_anchor_trie = yaml_anchor_trie{}
+	if typ == yaml_DOCUMENT_START_TOKEN {
+		if !parser.scanner_has_version {
+			parser.scanner_yaml11 = parser.scanner_legacy
+		}
+		parser.scanner_has_version = false
+	}
 	// Reset the indentation level.
 	if !yaml_parser_unroll_indent(parser, -1) {
 		return false
@@ -1066,25 +1092,30 @@ func yaml_parser_fetch_document_indicator(parser *yaml_parser_t, typ yaml_token_
 	end_mark := parser.mark
 
 	if typ == yaml_DOCUMENT_END_TOKEN {
-		if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
+		if !yaml_parser_document_end_buffer(parser) {
 			return false
 		}
 		for is_blank(parser.buffer, parser.buffer_pos) {
 			skip(parser)
-			if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
+			if !yaml_parser_document_end_buffer(parser) {
 				return false
 			}
 		}
 		if parser.buffer[parser.buffer_pos] == '#' {
-			for !is_breakz(parser.buffer, parser.buffer_pos) {
+			for !scanner_breakz(parser, parser.buffer, parser.buffer_pos) {
 				skip(parser)
-				if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
+				if !yaml_parser_document_end_buffer(parser) {
 					return false
 				}
 			}
 		}
-		if !is_breakz(parser.buffer, parser.buffer_pos) {
+		if !scanner_breakz(parser, parser.buffer, parser.buffer_pos) {
 			return yaml_parser_set_scanner_error(parser, "", parser.mark, "unexpected content after document end")
+		}
+		if parser.reader_error_end_marker {
+			parser.buffer = parser.buffer[:parser.buffer_pos]
+			parser.unread--
+			parser.reader_error_end_marker = false
 		}
 	}
 
@@ -1097,6 +1128,10 @@ func yaml_parser_fetch_document_indicator(parser *yaml_parser_t, typ yaml_token_
 	// Append the token to the queue.
 	yaml_insert_token(parser, -1, &token)
 	return true
+}
+
+func yaml_parser_document_end_buffer(parser *yaml_parser_t) bool {
+	return parser.unread >= 1 || yaml_parser_update_buffer(parser, 1) || yaml_parser_defer_document_end_error(parser)
 }
 
 // Produce the FLOW-SEQUENCE-START or FLOW-MAPPING-START token.
@@ -1429,6 +1464,11 @@ func yaml_parser_fetch_plain_scalar(parser *yaml_parser_t) bool {
 	if !yaml_parser_scan_plain_scalar(parser, &token) {
 		return false
 	}
+	simpleKey := &parser.simple_keys[len(parser.simple_keys)-1]
+	if parser.flow_level > 0 && simpleKey.possible && token.end_mark.line > simpleKey.mark.line {
+		simpleKey.multiline = true
+		simpleKey.end_line = token.end_mark.line
+	}
 	yaml_insert_token(parser, -1, &token)
 	return true
 }
@@ -1436,6 +1476,7 @@ func yaml_parser_fetch_plain_scalar(parser *yaml_parser_t) bool {
 // Eat whitespaces and comments until the next token is found.
 func yaml_parser_scan_to_next_token(parser *yaml_parser_t) bool {
 	bomBeforeDocument := false
+	inline := parser.mark.column > 0
 
 	// Until the next token is not found.
 	for {
@@ -1443,16 +1484,19 @@ func yaml_parser_scan_to_next_token(parser *yaml_parser_t) bool {
 		if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
 			return false
 		}
-		if parser.mark.column == 0 && is_bom(parser.buffer, parser.buffer_pos) {
+		for parser.mark.column == 0 && is_bom(parser.buffer, parser.buffer_pos) {
 			if parser.flow_level > 0 {
 				return yaml_parser_set_scanner_error(parser, "", parser.mark, "unexpected byte order mark in flow collection")
 			}
-			if parser.last_token == yaml_VERSION_DIRECTIVE_TOKEN || parser.last_token == yaml_TAG_DIRECTIVE_TOKEN {
+			if parser.last_token == yaml_VERSION_DIRECTIVE_TOKEN || parser.last_token == yaml_TAG_DIRECTIVE_TOKEN || parser.last_token == yaml_RESERVED_DIRECTIVE_TOKEN {
 				return yaml_parser_set_scanner_error(parser, "", parser.mark, "unexpected byte order mark after directive")
 			}
-			bomBeforeDocument = bomBeforeDocument || parser.tokens_parsed > 1
+			bomBeforeDocument = bomBeforeDocument || parser.tokens_parsed+len(parser.tokens)-parser.tokens_head > 1
 			skip(parser)
 			parser.mark.column--
+			if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
+				return false
+			}
 		}
 
 		// Eat whitespaces.
@@ -1464,16 +1508,23 @@ func yaml_parser_scan_to_next_token(parser *yaml_parser_t) bool {
 			return false
 		}
 
-		for parser.buffer[parser.buffer_pos] == ' ' || ((parser.flow_level > 0 || !parser.simple_key_allowed) && parser.buffer[parser.buffer_pos] == '\t') {
+		indentationTab := false
+		for is_blank(parser.buffer, parser.buffer_pos) {
+			if parser.buffer[parser.buffer_pos] == '\t' && parser.flow_level == 0 && !inline {
+				indentationTab = true
+			}
 			skip(parser)
 			if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
 				return false
 			}
 		}
+		if indentationTab && parser.buffer[parser.buffer_pos] != '#' && !scanner_breakz(parser, parser.buffer, parser.buffer_pos) {
+			return yaml_parser_set_scanner_error(parser, "", parser.mark, "found a tab character where indentation is expected")
+		}
 
 		// Eat a comment until a line break.
 		if parser.buffer[parser.buffer_pos] == '#' {
-			for !is_breakz(parser.buffer, parser.buffer_pos) {
+			for !scanner_breakz(parser, parser.buffer, parser.buffer_pos) {
 				skip(parser)
 				if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
 					return false
@@ -1482,11 +1533,12 @@ func yaml_parser_scan_to_next_token(parser *yaml_parser_t) bool {
 		}
 
 		// If it is a line break, eat it.
-		if is_break(parser.buffer, parser.buffer_pos) {
+		if scanner_break(parser, parser.buffer, parser.buffer_pos) {
 			if parser.unread < 2 && !yaml_parser_update_buffer(parser, 2) {
 				return false
 			}
 			skip_line(parser)
+			inline = false
 
 			// In the block context, a new line may start a simple key.
 			if parser.flow_level == 0 {
@@ -1498,10 +1550,10 @@ func yaml_parser_scan_to_next_token(parser *yaml_parser_t) bool {
 					return false
 				}
 				p := parser.buffer[parser.buffer_pos:]
-				documentEnd := parser.mark.column == 0 && p[0] == '.' && p[1] == '.' && p[2] == '.' && is_blankz(p, 3)
+				documentEnd := parser.mark.column == 0 && p[0] == '.' && p[1] == '.' && p[2] == '.' && scanner_blankz(parser, p, 3)
 				if documentEnd || !(p[0] == 0 || parser.last_token == yaml_DOCUMENT_END_TOKEN ||
 					parser.mark.column == 0 && (p[0] == '%' ||
-						p[0] == '-' && p[1] == '-' && p[2] == '-' && is_blankz(p, 3))) {
+						p[0] == '-' && p[1] == '-' && p[2] == '-' && scanner_blankz(parser, p, 3))) {
 					return yaml_parser_set_scanner_error(parser, "", parser.mark, "expected document start after byte order mark")
 				}
 			}
@@ -1538,6 +1590,8 @@ func yaml_parser_scan_directive(parser *yaml_parser_t, token *yaml_token_t) bool
 		if !yaml_parser_scan_version_directive_value(parser, start_mark, &major, &minor) {
 			return false
 		}
+		parser.scanner_yaml11 = major == 1 && minor == 1
+		parser.scanner_has_version = true
 		end_mark := parser.mark
 
 		// Create a VERSION-DIRECTIVE token.
@@ -1569,9 +1623,13 @@ func yaml_parser_scan_directive(parser *yaml_parser_t, token *yaml_token_t) bool
 
 		// Unknown directive.
 	} else {
-		yaml_parser_set_scanner_error(parser, "while scanning a directive",
-			start_mark, "found unknown directive name")
-		return false
+		for !scanner_breakz(parser, parser.buffer, parser.buffer_pos) {
+			skip(parser)
+			if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
+				return false
+			}
+		}
+		*token = yaml_token_t{typ: yaml_RESERVED_DIRECTIVE_TOKEN, start_mark: start_mark, end_mark: parser.mark}
 	}
 
 	// Eat the rest of the line including any comments.
@@ -1587,7 +1645,7 @@ func yaml_parser_scan_directive(parser *yaml_parser_t, token *yaml_token_t) bool
 	}
 
 	if parser.buffer[parser.buffer_pos] == '#' {
-		for !is_breakz(parser.buffer, parser.buffer_pos) {
+		for !scanner_breakz(parser, parser.buffer, parser.buffer_pos) {
 			skip(parser)
 			if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
 				return false
@@ -1596,14 +1654,14 @@ func yaml_parser_scan_directive(parser *yaml_parser_t, token *yaml_token_t) bool
 	}
 
 	// Check if we are at the end of the line.
-	if !is_breakz(parser.buffer, parser.buffer_pos) {
+	if !scanner_breakz(parser, parser.buffer, parser.buffer_pos) {
 		yaml_parser_set_scanner_error(parser, "while scanning a directive",
 			start_mark, "did not find expected comment or line break")
 		return false
 	}
 
 	// Eat a line break.
-	if is_break(parser.buffer, parser.buffer_pos) {
+	if scanner_break(parser, parser.buffer, parser.buffer_pos) {
 		if parser.unread < 2 && !yaml_parser_update_buffer(parser, 2) {
 			return false
 		}
@@ -1628,7 +1686,7 @@ func yaml_parser_scan_directive_name(parser *yaml_parser_t, start_mark yaml_mark
 	}
 
 	var s []byte
-	for is_alpha(parser.buffer, parser.buffer_pos) {
+	for !scanner_blankz(parser, parser.buffer, parser.buffer_pos) {
 		s = read(parser, s)
 		if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
 			return false
@@ -1642,12 +1700,6 @@ func yaml_parser_scan_directive_name(parser *yaml_parser_t, start_mark yaml_mark
 		return false
 	}
 
-	// Check for an blank character after the name.
-	if !is_blankz(parser.buffer, parser.buffer_pos) {
-		yaml_parser_set_scanner_error(parser, "while scanning a directive",
-			start_mark, "found unexpected non-alphabetical character")
-		return false
-	}
 	*name = s
 	return true
 }
@@ -1783,7 +1835,7 @@ func yaml_parser_scan_tag_directive_value(parser *yaml_parser_t, start_mark yaml
 	if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
 		return false
 	}
-	if !is_blankz(parser.buffer, parser.buffer_pos) {
+	if !scanner_blankz(parser, parser.buffer, parser.buffer_pos) {
 		yaml_parser_set_scanner_error(parser, "while scanning a %TAG directive",
 			start_mark, "did not find expected whitespace or line break")
 		return false
@@ -1792,6 +1844,61 @@ func yaml_parser_scan_tag_directive_value(parser *yaml_parser_t, start_mark yaml
 	*handle = handle_value
 	*prefix = prefix_value
 	return true
+}
+
+func is_anchor_char(parser *yaml_parser_t, buffer []byte, pos int) bool {
+	return !scanner_blankz(parser, buffer, pos) && !is_flow_delimiter(buffer[pos]) && !is_bom(buffer, pos)
+}
+
+func (trie *yaml_anchor_trie) add(name []byte) {
+	if trie.edges == nil {
+		trie.edges = make(map[yaml_anchor_edge]int)
+		trie.terminals = append(trie.terminals, false)
+	}
+	node := 0
+	for _, c := range name {
+		edge := yaml_anchor_edge{parent: node, char: c}
+		next, ok := trie.edges[edge]
+		if !ok {
+			next = len(trie.terminals)
+			trie.edges[edge] = next
+			trie.terminals = append(trie.terminals, false)
+		}
+		node = next
+	}
+	trie.terminals[node] = true
+}
+
+func yaml_parser_flow_alias_separator(parser *yaml_parser_t) (int, bool) {
+	offset, characters, separator := 0, 0, -1
+	node := 0
+	trie := &parser.scanned_anchor_trie
+	for {
+		if parser.unread < characters+1 && !yaml_parser_update_buffer(parser, characters+1) {
+			return -1, false
+		}
+		pos := parser.buffer_pos + offset
+		if !is_anchor_char(parser, parser.buffer, pos) {
+			break
+		}
+		if parser.buffer[pos] == ':' && node >= 0 && len(trie.terminals) > 0 && trie.terminals[node] {
+			separator = offset
+		}
+		w := width(parser.buffer[pos])
+		for i := 0; i < w && node >= 0; i++ {
+			if next, ok := trie.edges[yaml_anchor_edge{parent: node, char: parser.buffer[pos+i]}]; ok {
+				node = next
+			} else {
+				node = -1
+			}
+		}
+		offset += w
+		characters++
+	}
+	if node >= 0 && len(trie.terminals) > 0 && trie.terminals[node] {
+		return -1, true
+	}
+	return separator, true
 }
 
 func yaml_parser_scan_anchor(parser *yaml_parser_t, token *yaml_token_t, typ yaml_token_type_t) bool {
@@ -1806,7 +1913,28 @@ func yaml_parser_scan_anchor(parser *yaml_parser_t, token *yaml_token_t, typ yam
 		return false
 	}
 
-	for is_alpha(parser.buffer, parser.buffer_pos) {
+	separator := -1
+	if typ == yaml_ALIAS_TOKEN && parser.flow_level > 0 {
+		var ok bool
+		separator, ok = yaml_parser_flow_alias_separator(parser)
+		if !ok {
+			return false
+		}
+	}
+	for is_anchor_char(parser, parser.buffer, parser.buffer_pos) {
+		if separator >= 0 && len(s) == separator {
+			break
+		}
+		if typ == yaml_ALIAS_TOKEN && parser.flow_level == 0 && parser.buffer[parser.buffer_pos] == ':' {
+			if parser.unread < 2 && !yaml_parser_update_buffer(parser, 2) {
+				return false
+			}
+			next := parser.buffer[parser.buffer_pos+1]
+			if (scanner_blankz(parser, parser.buffer, parser.buffer_pos+1) || is_flow_delimiter(next)) &&
+				parser.scanned_anchors[string(s)] && !parser.scanned_anchors[string(s)+":"] {
+				break
+			}
+		}
 		s = read(parser, s)
 		if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
 			return false
@@ -1814,6 +1942,13 @@ func yaml_parser_scan_anchor(parser *yaml_parser_t, token *yaml_token_t, typ yam
 	}
 
 	end_mark := parser.mark
+	if is_bom(parser.buffer, parser.buffer_pos) {
+		context := "while scanning an alias"
+		if typ == yaml_ANCHOR_TOKEN {
+			context = "while scanning an anchor"
+		}
+		return yaml_parser_set_scanner_error(parser, context, start_mark, "found BOM in anchor or alias name")
+	}
 
 	/*
 	 * Check if length of the anchor is greater than 0 and it is followed by
@@ -1823,7 +1958,7 @@ func yaml_parser_scan_anchor(parser *yaml_parser_t, token *yaml_token_t, typ yam
 	 */
 
 	if len(s) == 0 ||
-		!(is_blankz(parser.buffer, parser.buffer_pos) || parser.buffer[parser.buffer_pos] == '?' ||
+		!(scanner_blankz(parser, parser.buffer, parser.buffer_pos) || is_flow_delimiter(parser.buffer[parser.buffer_pos]) || parser.buffer[parser.buffer_pos] == '?' ||
 			parser.buffer[parser.buffer_pos] == ':' || parser.buffer[parser.buffer_pos] == ',' ||
 			parser.buffer[parser.buffer_pos] == ']' || parser.buffer[parser.buffer_pos] == '}' ||
 			parser.buffer[parser.buffer_pos] == '%' || parser.buffer[parser.buffer_pos] == '@' ||
@@ -1843,6 +1978,13 @@ func yaml_parser_scan_anchor(parser *yaml_parser_t, token *yaml_token_t, typ yam
 		start_mark: start_mark,
 		end_mark:   end_mark,
 		value:      s,
+	}
+	if typ == yaml_ANCHOR_TOKEN {
+		if parser.scanned_anchors == nil {
+			parser.scanned_anchors = make(map[string]bool)
+		}
+		parser.scanned_anchors[string(s)] = true
+		parser.scanned_anchor_trie.add(s)
 	}
 
 	return true
@@ -1917,7 +2059,7 @@ func yaml_parser_scan_tag(parser *yaml_parser_t, token *yaml_token_t) bool {
 	if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
 		return false
 	}
-	if !is_blankz(parser.buffer, parser.buffer_pos) && !(parser.flow_level > 0 && is_flow_delimiter(parser.buffer[parser.buffer_pos])) {
+	if !scanner_blankz(parser, parser.buffer, parser.buffer_pos) && !(parser.flow_level > 0 && is_flow_delimiter(parser.buffer[parser.buffer_pos])) {
 		yaml_parser_set_scanner_error(parser, "while scanning a tag",
 			start_mark, "did not find expected whitespace or line break")
 		return false
@@ -2019,6 +2161,10 @@ func yaml_parser_scan_tag_uri(parser *yaml_parser_t, directive, shorthand bool, 
 		if shorthand && parser.flow_level > 0 && is_flow_delimiter(parser.buffer[parser.buffer_pos]) {
 			break
 		}
+		if shorthand && (parser.buffer[parser.buffer_pos] == ',' || parser.buffer[parser.buffer_pos] == '[' || parser.buffer[parser.buffer_pos] == ']') {
+			yaml_parser_set_scanner_tag_error(parser, directive, start_mark, "unescaped flow indicator in tag suffix")
+			return false
+		}
 		// Check if it is a URI-escape sequence.
 		if parser.buffer[parser.buffer_pos] == '%' {
 			if !yaml_parser_scan_uri_escapes(parser, directive, start_mark, &s) {
@@ -2042,49 +2188,21 @@ func yaml_parser_scan_tag_uri(parser *yaml_parser_t, directive, shorthand bool, 
 	return true
 }
 
-// Decode an URI-escape sequence corresponding to a single UTF-8 character.
+// Scan a URI-escaped octet.
 func yaml_parser_scan_uri_escapes(parser *yaml_parser_t, directive bool, start_mark yaml_mark_t, s *[]byte) bool {
-
-	// Decode the required number of characters.
-	w := 1024
-	for w > 0 {
-		// Check for a URI-escaped octet.
-		if parser.unread < 3 && !yaml_parser_update_buffer(parser, 3) {
-			return false
-		}
-
-		if !(parser.buffer[parser.buffer_pos] == '%' &&
-			is_hex(parser.buffer, parser.buffer_pos+1) &&
-			is_hex(parser.buffer, parser.buffer_pos+2)) {
-			return yaml_parser_set_scanner_tag_error(parser, directive,
-				start_mark, "did not find URI escaped octet")
-		}
-
-		// Get the octet.
-		octet := byte((as_hex(parser.buffer, parser.buffer_pos+1) << 4) + as_hex(parser.buffer, parser.buffer_pos+2))
-
-		// If it is the leading octet, determine the length of the UTF-8 sequence.
-		if w == 1024 {
-			w = width(octet)
-			if w == 0 {
-				return yaml_parser_set_scanner_tag_error(parser, directive,
-					start_mark, "found an incorrect leading UTF-8 octet")
-			}
-		} else {
-			// Check if the trailing octet is correct.
-			if octet&0xC0 != 0x80 {
-				return yaml_parser_set_scanner_tag_error(parser, directive,
-					start_mark, "found an incorrect trailing UTF-8 octet")
-			}
-		}
-
-		// Copy the octet and move the pointers.
-		*s = append(*s, octet)
-		skip(parser)
-		skip(parser)
-		skip(parser)
-		w--
+	if parser.unread < 3 && !yaml_parser_update_buffer(parser, 3) {
+		return false
 	}
+	if !(parser.buffer[parser.buffer_pos] == '%' &&
+		is_hex(parser.buffer, parser.buffer_pos+1) &&
+		is_hex(parser.buffer, parser.buffer_pos+2)) {
+		return yaml_parser_set_scanner_tag_error(parser, directive,
+			start_mark, "did not find URI escaped octet")
+	}
+	*s = append(*s, parser.buffer[parser.buffer_pos:parser.buffer_pos+3]...)
+	skip(parser)
+	skip(parser)
+	skip(parser)
 	return true
 }
 
@@ -2162,7 +2280,7 @@ func yaml_parser_scan_block_scalar(parser *yaml_parser_t, token *yaml_token_t, l
 		}
 	}
 	if parser.buffer[parser.buffer_pos] == '#' {
-		for !is_breakz(parser.buffer, parser.buffer_pos) {
+		for !scanner_breakz(parser, parser.buffer, parser.buffer_pos) {
 			skip(parser)
 			if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
 				return false
@@ -2171,14 +2289,14 @@ func yaml_parser_scan_block_scalar(parser *yaml_parser_t, token *yaml_token_t, l
 	}
 
 	// Check if we are at the end of the line.
-	if !is_breakz(parser.buffer, parser.buffer_pos) {
+	if !scanner_breakz(parser, parser.buffer, parser.buffer_pos) {
 		yaml_parser_set_scanner_error(parser, "while scanning a block scalar",
 			start_mark, "did not find expected comment or line break")
 		return false
 	}
 
 	// Eat a line break.
-	if is_break(parser.buffer, parser.buffer_pos) {
+	if scanner_break(parser, parser.buffer, parser.buffer_pos) {
 		if parser.unread < 2 && !yaml_parser_update_buffer(parser, 2) {
 			return false
 		}
@@ -2199,7 +2317,8 @@ func yaml_parser_scan_block_scalar(parser *yaml_parser_t, token *yaml_token_t, l
 
 	// Scan the leading line breaks and determine the indentation level if needed.
 	var s, leading_break, trailing_breaks []byte
-	if !yaml_parser_scan_block_scalar_breaks(parser, &indent, &trailing_breaks, start_mark, &end_mark) {
+	indentSet := increment > 0
+	if !yaml_parser_scan_block_scalar_breaks(parser, &indent, &indentSet, &trailing_breaks, start_mark, &end_mark) {
 		return false
 	}
 
@@ -2209,6 +2328,19 @@ func yaml_parser_scan_block_scalar(parser *yaml_parser_t, token *yaml_token_t, l
 	}
 	var leading_blank, trailing_blank bool
 	for parser.mark.column == indent && !is_z(parser.buffer, parser.buffer_pos) {
+		if parser.mark.column == 0 {
+			if parser.unread < 5 && !yaml_parser_update_buffer(parser, 4) {
+				return false
+			}
+			p := parser.buffer[parser.buffer_pos:]
+			if is_bom(p, 0) {
+				break
+			}
+			if (p[0] == '-' && p[1] == '-' && p[2] == '-' ||
+				p[0] == '.' && p[1] == '.' && p[2] == '.') && scanner_blankz(parser, p, 3) {
+				break
+			}
+		}
 		// We are at the beginning of a non-empty line.
 
 		// Is it a trailing whitespace?
@@ -2233,7 +2365,11 @@ func yaml_parser_scan_block_scalar(parser *yaml_parser_t, token *yaml_token_t, l
 		leading_blank = is_blank(parser.buffer, parser.buffer_pos)
 
 		// Consume the current line.
-		for !is_breakz(parser.buffer, parser.buffer_pos) {
+		for !scanner_breakz(parser, parser.buffer, parser.buffer_pos) {
+			if is_bom(parser.buffer, parser.buffer_pos) {
+				return yaml_parser_set_scanner_error(parser, "while scanning a block scalar",
+					start_mark, "found a byte order mark in scalar content")
+			}
 			s = read(parser, s)
 			if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
 				return false
@@ -2248,7 +2384,7 @@ func yaml_parser_scan_block_scalar(parser *yaml_parser_t, token *yaml_token_t, l
 		leading_break = read_line(parser, leading_break)
 
 		// Eat the following indentation spaces and line breaks.
-		if !yaml_parser_scan_block_scalar_breaks(parser, &indent, &trailing_breaks, start_mark, &end_mark) {
+		if !yaml_parser_scan_block_scalar_breaks(parser, &indent, &indentSet, &trailing_breaks, start_mark, &end_mark) {
 			return false
 		}
 	}
@@ -2277,7 +2413,7 @@ func yaml_parser_scan_block_scalar(parser *yaml_parser_t, token *yaml_token_t, l
 
 // Scan indentation spaces and line breaks for a block scalar.  Determine the
 // indentation level if needed.
-func yaml_parser_scan_block_scalar_breaks(parser *yaml_parser_t, indent *int, breaks *[]byte, start_mark yaml_mark_t, end_mark *yaml_mark_t) bool {
+func yaml_parser_scan_block_scalar_breaks(parser *yaml_parser_t, indent *int, indentSet *bool, breaks *[]byte, start_mark yaml_mark_t, end_mark *yaml_mark_t) bool {
 	*end_mark = parser.mark
 
 	// Eat the indentation spaces and line breaks.
@@ -2287,7 +2423,7 @@ func yaml_parser_scan_block_scalar_breaks(parser *yaml_parser_t, indent *int, br
 		if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
 			return false
 		}
-		for (*indent == 0 || parser.mark.column < *indent) && is_space(parser.buffer, parser.buffer_pos) {
+		for (!*indentSet || parser.mark.column < *indent) && is_space(parser.buffer, parser.buffer_pos) {
 			skip(parser)
 			if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
 				return false
@@ -2299,10 +2435,10 @@ func yaml_parser_scan_block_scalar_breaks(parser *yaml_parser_t, indent *int, br
 
 		// Check for a tab character messing the indentation.
 		required := *indent
-		if required == 0 {
+		if !*indentSet {
 			required = parser.indent + 1
-			if required < 1 {
-				required = 1
+			if required < 0 {
+				required = 0
 			}
 			if required < max_indent {
 				required = max_indent
@@ -2314,7 +2450,7 @@ func yaml_parser_scan_block_scalar_breaks(parser *yaml_parser_t, indent *int, br
 		}
 
 		// Have we found a non-empty line?
-		if !is_break(parser.buffer, parser.buffer_pos) {
+		if !scanner_break(parser, parser.buffer, parser.buffer_pos) {
 			break
 		}
 
@@ -2328,7 +2464,7 @@ func yaml_parser_scan_block_scalar_breaks(parser *yaml_parser_t, indent *int, br
 	}
 
 	// Determine the indentation level if needed.
-	if *indent == 0 {
+	if !*indentSet {
 		*indent = max_indent
 		if *indent < parser.indent+1 {
 			*indent = parser.indent + 1
@@ -2338,11 +2474,12 @@ func yaml_parser_scan_block_scalar_breaks(parser *yaml_parser_t, indent *int, br
 				return false
 			}
 			p := parser.buffer[parser.buffer_pos:]
-			if p[0] == '-' && p[1] == '-' && p[2] == '-' && is_blankz(p, 3) ||
-				p[0] == '.' && p[1] == '.' && p[2] == '.' && is_blankz(p, 3) {
+			if p[0] == '-' && p[1] == '-' && p[2] == '-' && scanner_blankz(parser, p, 3) ||
+				p[0] == '.' && p[1] == '.' && p[2] == '.' && scanner_blankz(parser, p, 3) {
 				*indent = 1
 			}
 		}
+		*indentSet = true
 	}
 	return true
 }
@@ -2368,7 +2505,7 @@ func yaml_parser_scan_flow_scalar(parser *yaml_parser_t, token *yaml_token_t, si
 				(parser.buffer[parser.buffer_pos+0] == '.' &&
 					parser.buffer[parser.buffer_pos+1] == '.' &&
 					parser.buffer[parser.buffer_pos+2] == '.')) &&
-			is_blankz(parser.buffer, parser.buffer_pos+3) {
+			scanner_blankz(parser, parser.buffer, parser.buffer_pos+3) {
 			yaml_parser_set_scanner_error(parser, "while scanning a quoted scalar",
 				start_mark, "found unexpected document indicator")
 			return false
@@ -2383,7 +2520,7 @@ func yaml_parser_scan_flow_scalar(parser *yaml_parser_t, token *yaml_token_t, si
 
 		// Consume non-blank characters.
 		leading_blanks := false
-		for !is_blankz(parser.buffer, parser.buffer_pos) {
+		for !scanner_blankz(parser, parser.buffer, parser.buffer_pos) {
 			if single && parser.buffer[parser.buffer_pos] == '\'' && parser.buffer[parser.buffer_pos+1] == '\'' {
 				// Is is an escaped single quote.
 				s = append(s, '\'')
@@ -2397,7 +2534,7 @@ func yaml_parser_scan_flow_scalar(parser *yaml_parser_t, token *yaml_token_t, si
 				// It is a right double quote.
 				break
 
-			} else if !single && parser.buffer[parser.buffer_pos] == '\\' && is_break(parser.buffer, parser.buffer_pos+1) {
+			} else if !single && parser.buffer[parser.buffer_pos] == '\\' && scanner_break(parser, parser.buffer, parser.buffer_pos+1) {
 				// It is an escaped line break.
 				if parser.unread < 3 && !yaml_parser_update_buffer(parser, 3) {
 					return false
@@ -2539,7 +2676,7 @@ func yaml_parser_scan_flow_scalar(parser *yaml_parser_t, token *yaml_token_t, si
 		}
 
 		// Consume blank characters.
-		for is_blank(parser.buffer, parser.buffer_pos) || is_break(parser.buffer, parser.buffer_pos) {
+		for is_blank(parser.buffer, parser.buffer_pos) || scanner_break(parser, parser.buffer, parser.buffer_pos) {
 			if is_blank(parser.buffer, parser.buffer_pos) {
 				// Consume a space or a tab character.
 				if !leading_blanks {
@@ -2626,9 +2763,12 @@ func yaml_parser_scan_plain_scalar(parser *yaml_parser_t, token *yaml_token_t) b
 				return false
 			}
 			pos := parser.buffer_pos + 3
-			if parser.buffer[pos] == '#' || parser.buffer[pos] == '%' || is_blankz(parser.buffer, pos) || parser.buffer[pos] == '-' && parser.buffer[pos+1] == '-' && parser.buffer[pos+2] == '-' && is_blankz(parser.buffer, pos+3) {
+			if parser.buffer[pos] == '#' || parser.buffer[pos] == '%' || scanner_blankz(parser, parser.buffer, pos) || parser.buffer[pos] == '-' && parser.buffer[pos+1] == '-' && parser.buffer[pos+2] == '-' && scanner_blankz(parser, parser.buffer, pos+3) {
 				break
 			}
+		}
+		if parser.flow_level == 0 && parser.mark.column == 0 && parser.buffer[parser.buffer_pos] == '%' {
+			break
 		}
 		if parser.mark.column == 0 &&
 			((parser.buffer[parser.buffer_pos+0] == '-' &&
@@ -2637,7 +2777,7 @@ func yaml_parser_scan_plain_scalar(parser *yaml_parser_t, token *yaml_token_t) b
 				(parser.buffer[parser.buffer_pos+0] == '.' &&
 					parser.buffer[parser.buffer_pos+1] == '.' &&
 					parser.buffer[parser.buffer_pos+2] == '.')) &&
-			is_blankz(parser.buffer, parser.buffer_pos+3) {
+			scanner_blankz(parser, parser.buffer, parser.buffer_pos+3) {
 			break
 		}
 
@@ -2647,13 +2787,13 @@ func yaml_parser_scan_plain_scalar(parser *yaml_parser_t, token *yaml_token_t) b
 		}
 
 		// Consume non-blank characters.
-		for !is_blankz(parser.buffer, parser.buffer_pos) {
+		for !scanner_blankz(parser, parser.buffer, parser.buffer_pos) {
 			if is_bom(parser.buffer, parser.buffer_pos) {
 				return yaml_parser_set_scanner_error(parser, "while scanning a plain scalar", start_mark, "unexpected byte order mark")
 			}
 
 			// Check for indicators that may end a plain scalar.
-			if (parser.buffer[parser.buffer_pos] == ':' && (is_blankz(parser.buffer, parser.buffer_pos+1) ||
+			if (parser.buffer[parser.buffer_pos] == ':' && (scanner_blankz(parser, parser.buffer, parser.buffer_pos+1) ||
 				parser.flow_level > 0 && is_flow_delimiter(parser.buffer[parser.buffer_pos+1]))) ||
 				(parser.flow_level > 0 &&
 					(parser.buffer[parser.buffer_pos] == ',' ||
@@ -2696,7 +2836,7 @@ func yaml_parser_scan_plain_scalar(parser *yaml_parser_t, token *yaml_token_t) b
 		}
 
 		// Is it the end?
-		if !(is_blank(parser.buffer, parser.buffer_pos) || is_break(parser.buffer, parser.buffer_pos)) {
+		if !(is_blank(parser.buffer, parser.buffer_pos) || scanner_break(parser, parser.buffer, parser.buffer_pos)) {
 			break
 		}
 
@@ -2705,14 +2845,13 @@ func yaml_parser_scan_plain_scalar(parser *yaml_parser_t, token *yaml_token_t) b
 			return false
 		}
 
-		for is_blank(parser.buffer, parser.buffer_pos) || is_break(parser.buffer, parser.buffer_pos) {
+		indentationTab := false
+		for is_blank(parser.buffer, parser.buffer_pos) || scanner_break(parser, parser.buffer, parser.buffer_pos) {
 			if is_blank(parser.buffer, parser.buffer_pos) {
 
 				// Check for tab characters that abuse indentation.
 				if leading_blanks && parser.mark.column < indent && is_tab(parser.buffer, parser.buffer_pos) {
-					yaml_parser_set_scanner_error(parser, "while scanning a plain scalar",
-						start_mark, "found a tab character that violates indentation")
-					return false
+					indentationTab = true
 				}
 
 				// Consume a space or a tab character.
@@ -2722,6 +2861,7 @@ func yaml_parser_scan_plain_scalar(parser *yaml_parser_t, token *yaml_token_t) b
 					skip(parser)
 				}
 			} else {
+				indentationTab = false
 				if parser.unread < 2 && !yaml_parser_update_buffer(parser, 2) {
 					return false
 				}
@@ -2738,6 +2878,10 @@ func yaml_parser_scan_plain_scalar(parser *yaml_parser_t, token *yaml_token_t) b
 			if parser.unread < 1 && !yaml_parser_update_buffer(parser, 1) {
 				return false
 			}
+		}
+		if indentationTab && parser.buffer[parser.buffer_pos] != '#' && !is_z(parser.buffer, parser.buffer_pos) {
+			return yaml_parser_set_scanner_error(parser, "while scanning a plain scalar", start_mark,
+				"found a tab character that violates indentation")
 		}
 
 		// Check indentation level.

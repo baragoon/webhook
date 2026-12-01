@@ -11,6 +11,23 @@ func yaml_parser_set_reader_error(parser *yaml_parser_t, problem string, offset 
 	return false
 }
 
+func yaml_parser_defer_document_end_error(parser *yaml_parser_t) bool {
+	if parser.error != yaml_READER_ERROR || parser.read_error == nil ||
+		parser.raw_buffer_pos != len(parser.raw_buffer) {
+		return false
+	}
+	parser.pending_reader_problem = parser.problem
+	parser.pending_reader_offset = parser.problem_offset
+	parser.pending_reader_value = parser.problem_value
+	parser.error = yaml_NO_ERROR
+	parser.problem = ""
+	// Provide a temporary boundary for the marker; the next read reports the error.
+	parser.buffer = append(parser.buffer, 0)
+	parser.unread++
+	parser.reader_error_end_marker = true
+	return true
+}
+
 // Byte order marks.
 const (
 	bom_UTF8    = "\xef\xbb\xbf"
@@ -93,9 +110,13 @@ func yaml_parser_update_raw_buffer(parser *yaml_parser_t) bool {
 	parser.raw_buffer = parser.raw_buffer[:len(parser.raw_buffer)+size_read]
 	if err == io.EOF {
 		parser.eof = true
-	} else if err != nil && parser.input_reader != nil && (len(parser.raw_buffer)-parser.raw_buffer_pos > 0 || parser.unread > 0) {
-		parser.read_error = err
 	} else if err != nil {
+		if parser.input_reader != nil {
+			parser.read_error = err
+			if len(parser.raw_buffer)-parser.raw_buffer_pos > 0 || parser.unread > 0 {
+				return true
+			}
+		}
 		return yaml_parser_set_reader_error(parser, "input error: "+err.Error(), parser.offset, -1)
 	}
 	return true
@@ -149,7 +170,14 @@ func yaml_parser_update_buffer(parser *yaml_parser_t, length int) (ok bool) {
 	// Open the whole buffer for writing, and cut it before returning.
 	parser.buffer = parser.buffer[:cap(parser.buffer)]
 	defer func() {
-		if !ok && parser.input_reader != nil && parser.error == yaml_READER_ERROR && parser.unread >= length {
+		endMarker := !ok && parser.error == yaml_READER_ERROR && parser.read_error != nil &&
+			parser.raw_buffer_pos == len(parser.raw_buffer) && parser.mark.column == 0 &&
+			length == 4 && parser.unread == 3 && buffer_len-parser.buffer_pos == 3 &&
+			string(parser.buffer[parser.buffer_pos:buffer_len]) == "..."
+		if endMarker {
+			parser.buffer = parser.buffer[:buffer_len]
+			ok = yaml_parser_defer_document_end_error(parser)
+		} else if !ok && parser.error == yaml_READER_ERROR && parser.unread >= length {
 			parser.pending_reader_problem = parser.problem
 			parser.pending_reader_offset = parser.problem_offset
 			parser.pending_reader_value = parser.problem_value
@@ -443,9 +471,13 @@ func yaml_parser_update_buffer(parser *yaml_parser_t, length int) (ok bool) {
 	// every single check that calls this function to make sure the buffer
 	// has a given length is Go) panicking; or C) accessing invalid memory.
 	// This happens here due to the EOF above breaking early.
-	for buffer_len-parser.buffer_pos < length {
+	for parser.unread < length {
+		if buffer_len == len(parser.buffer) {
+			parser.buffer = append(parser.buffer, 0)
+		}
 		parser.buffer[buffer_len] = 0
 		buffer_len++
+		parser.unread++
 	}
 	parser.buffer = parser.buffer[:buffer_len]
 	return true

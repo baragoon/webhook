@@ -18,6 +18,15 @@ func TestEmitterReviewClearsDocumentTagDirectives(t *testing.T) {
 	e.emit()
 	yaml_scalar_event_initialize(&e.event, nil, nil, []byte("value"), true, false, yaml_PLAIN_SCALAR_STYLE)
 	e.emit()
+	found := false
+	for _, directive := range e.emitter.tag_directives {
+		if string(directive.handle) == "!example!" && string(directive.prefix) == "tag:example.org,2026:" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("custom tag directive not active: %#v", e.emitter.tag_directives)
+	}
 	yaml_document_end_event_initialize(&e.event, true)
 	e.emit()
 
@@ -86,6 +95,37 @@ func TestEmitterReviewRejectsInvalidUTF8TagWithoutPanic(t *testing.T) {
 	}
 }
 
+func TestEmitterRejectsInvalidUTF8Scalar(t *testing.T) {
+	for _, value := range [][]byte{
+		{0xc2},
+		{0xed},
+		{0xef, 0xbb},
+		{0xf0, 0x9f, 0x98},
+		{0xc2, 'x'},
+	} {
+		t.Run(string(value), func(t *testing.T) {
+			e := newEncoder()
+			defer e.destroy()
+			e.init()
+			yaml_document_start_event_initialize(&e.event, nil, nil, true)
+			e.emit()
+			yaml_scalar_event_initialize(&e.event, nil, nil, value, true, true, yaml_PLAIN_SCALAR_STYLE)
+			if yaml_emitter_emit(&e.emitter, &e.event) || !strings.Contains(e.emitter.problem, "valid UTF-8") {
+				t.Fatalf("invalid scalar accepted or unexpected error: %q", e.emitter.problem)
+			}
+
+			encoded, err := Marshal(string(value))
+			if err != nil || !strings.Contains(string(encoded), "!!binary") {
+				t.Fatalf("binary encoding = %q, %v", encoded, err)
+			}
+			var decoded string
+			if err := Unmarshal(encoded, &decoded); err != nil || decoded != string(value) {
+				t.Fatalf("binary round trip = %q, %v", decoded, err)
+			}
+		})
+	}
+}
+
 func TestEmitterReviewPreservesTagHandleValidation(t *testing.T) {
 	emitter := &yaml_emitter_t{}
 	emitter.tag_directives = append(emitter.tag_directives, default_tag_directives...)
@@ -140,9 +180,11 @@ func TestEmitterReviewEmptyScalarsRespectBlockAndFlowContexts(t *testing.T) {
 		e.emit()
 		yaml_sequence_start_event_initialize(&e.event, nil, nil, true, style)
 		e.emit()
-		yaml_scalar_event_initialize(&e.event, nil, nil, nil, true, false, yaml_ANY_SCALAR_STYLE)
+		yaml_scalar_event_initialize(&e.event, nil, nil, []byte("null"), true, false, yaml_ANY_SCALAR_STYLE)
 		e.emit()
 		yaml_scalar_event_initialize(&e.event, nil, nil, nil, false, true, yaml_SINGLE_QUOTED_SCALAR_STYLE)
+		e.emit()
+		yaml_scalar_event_initialize(&e.event, []byte("empty"), nil, nil, true, false, yaml_ANY_SCALAR_STYLE)
 		e.emit()
 		yaml_sequence_end_event_initialize(&e.event)
 		e.emit()
@@ -154,12 +196,8 @@ func TestEmitterReviewEmptyScalarsRespectBlockAndFlowContexts(t *testing.T) {
 		if err := Unmarshal(e.out, &decoded); err != nil {
 			t.Fatalf("style %v: could not parse emitted sequence %q: %v", style, e.out, err)
 		}
-		wantFirst := interface{}(nil)
-		if style == yaml_FLOW_SEQUENCE_STYLE {
-			wantFirst = ""
-		}
-		if len(decoded) != 2 || decoded[0] != wantFirst || decoded[1] != "" {
-			t.Errorf("style %v: decoded %#v from %q, want [%#v, \"\"]", style, decoded, e.out, wantFirst)
+		if len(decoded) != 3 || decoded[0] != nil || decoded[1] != "" || decoded[2] != nil {
+			t.Errorf("style %v: decoded %#v from %q, want [nil, \"\", nil]", style, decoded, e.out)
 		}
 		e.destroy()
 	}

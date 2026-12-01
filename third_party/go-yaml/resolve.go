@@ -83,6 +83,10 @@ func resolve(tag string, in string) (rtag string, out interface{}) {
 }
 
 func resolveForDocument(tag string, in string, yaml11 bool) (rtag string, out interface{}) {
+	return resolveForDocumentMode(tag, in, yaml11, false)
+}
+
+func resolveForDocumentMode(tag string, in string, yaml11, legacyIntegers bool) (rtag string, out interface{}) {
 	if tag == "!" {
 		return yaml_STR_TAG, in
 	}
@@ -90,31 +94,27 @@ func resolveForDocument(tag string, in string, yaml11 bool) (rtag string, out in
 		return tag, in
 	}
 
-	defer func() {
-		switch tag {
-		case "", rtag, yaml_STR_TAG, yaml_BINARY_TAG:
-			return
-		case yaml_FLOAT_TAG:
-			if rtag == yaml_INT_TAG {
-				switch v := out.(type) {
-				case int64:
-					rtag = yaml_FLOAT_TAG
-					out = float64(v)
-					return
-				case int:
-					rtag = yaml_FLOAT_TAG
-					out = float64(v)
-					return
-				case uint64:
-					rtag = yaml_FLOAT_TAG
-					out = float64(v)
-					return
-				}
+	rtag, out = resolveValue(tag, in, yaml11, legacyIntegers)
+	switch tag {
+	case "", rtag, yaml_STR_TAG, yaml_BINARY_TAG:
+		return rtag, out
+	case yaml_FLOAT_TAG:
+		if rtag == yaml_INT_TAG {
+			switch v := out.(type) {
+			case int64:
+				return yaml_FLOAT_TAG, float64(v)
+			case int:
+				return yaml_FLOAT_TAG, float64(v)
+			case uint64:
+				return yaml_FLOAT_TAG, float64(v)
 			}
 		}
-		failf("cannot decode %s `%s` as a %s", shortTag(rtag), in, shortTag(tag))
-	}()
+	}
+	failf("cannot decode %s `%s` as a %s", shortTag(rtag), in, shortTag(tag))
+	return "", nil
+}
 
+func resolveValue(tag, in string, yaml11, legacyIntegers bool) (string, interface{}) {
 	// Any data is accepted as a !!str or !!binary.
 	// Otherwise, the prefix is enough of a hint about what it might be.
 	hint := byte('N')
@@ -153,8 +153,36 @@ func resolveForDocument(tag string, in string, yaml11 bool) (rtag string, out in
 				}
 			}
 
+			original := strings.TrimPrefix(strings.TrimPrefix(in, "+"), "-")
+			if tag == yaml_INT_TAG && yaml11 && strings.HasPrefix(original, "_") {
+				return yaml_STR_TAG, in
+			}
+			if tag == yaml_INT_TAG && yaml11 && (strings.HasPrefix(original, "0X") || strings.HasPrefix(original, "0B")) {
+				return yaml_STR_TAG, in
+			}
+			if yaml11 && (tag == "" || tag == yaml_INT_TAG) && strings.HasPrefix(original, "0_") {
+				rest := strings.TrimLeft(original[1:], "_")
+				if strings.HasPrefix(rest, "x") || strings.HasPrefix(rest, "X") ||
+					strings.HasPrefix(rest, "b") || strings.HasPrefix(rest, "B") {
+					return yaml_STR_TAG, in
+				}
+			}
 			plain := strings.Replace(in, "_", "", -1)
-			intv, err := strconv.ParseInt(plain, 0, 64)
+			unsigned := strings.TrimPrefix(strings.TrimPrefix(plain, "+"), "-")
+			if tag == yaml_INT_TAG && yaml11 && (strings.HasPrefix(unsigned, "0o") || strings.HasPrefix(unsigned, "0O")) {
+				return yaml_STR_TAG, in
+			}
+			if tag == yaml_FLOAT_TAG && !legacyIntegers && yamlStyleFloat.MatchString(plain) {
+				if value, err := strconv.ParseFloat(plain, 64); err == nil {
+					return yaml_FLOAT_TAG, value
+				}
+			}
+			explicitDecimal := tag == yaml_INT_TAG && !yaml11 && yamlStyleFloat.MatchString(plain) && !strings.ContainsAny(plain, ".eE")
+			base := 0
+			if explicitDecimal && !legacyIntegers {
+				base = 10
+			}
+			intv, err := strconv.ParseInt(plain, base, 64)
 			if err == nil {
 				if intv == int64(int(intv)) {
 					return yaml_INT_TAG, int(intv)
@@ -162,20 +190,23 @@ func resolveForDocument(tag string, in string, yaml11 bool) (rtag string, out in
 					return yaml_INT_TAG, intv
 				}
 			}
-			uintv, err := strconv.ParseUint(strings.TrimPrefix(plain, "+"), 0, 64)
+			uintv, err := strconv.ParseUint(strings.TrimPrefix(plain, "+"), base, 64)
 			if err == nil {
 				return yaml_INT_TAG, uintv
 			}
-			if tag == yaml_INT_TAG && !yaml11 && yamlStyleFloat.MatchString(plain) && !strings.ContainsAny(plain, ".eE") {
-				if value, err := strconv.ParseInt(plain, 10, 64); err == nil {
-					if value == int64(int(value)) {
-						return yaml_INT_TAG, int(value)
+			if explicitDecimal {
+				if legacyIntegers {
+					if value, err := strconv.ParseInt(plain, 10, 64); err == nil {
+						if value == int64(int(value)) {
+							return yaml_INT_TAG, int(value)
+						}
+						return yaml_INT_TAG, value
 					}
-					return yaml_INT_TAG, value
+					if value, err := strconv.ParseUint(strings.TrimPrefix(plain, "+"), 10, 64); err == nil {
+						return yaml_INT_TAG, value
+					}
 				}
-				if value, err := strconv.ParseUint(strings.TrimPrefix(plain, "+"), 10, 64); err == nil {
-					return yaml_INT_TAG, value
-				}
+				failf("cannot decode %s `%s` as a %s: integer out of range", shortTag(yaml_INT_TAG), in, shortTag(tag))
 			}
 			if yamlStyleFloat.MatchString(plain) {
 				floatv, err := strconv.ParseFloat(plain, 64)

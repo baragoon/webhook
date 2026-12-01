@@ -1,8 +1,10 @@
 package hook
 
 import (
+	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -351,20 +353,21 @@ func TestHookExtractCommandArguments(t *testing.T) {
 // we test both cases where the name of the data is used as the name of the
 // env key & the case where the hook definition sets the env var name to a
 // fixed value using the envname construct like so::
-//    [
-//      {
-//        "id": "push",
-//        "execute-command": "bb2mm",
-//        "command-working-directory": "/tmp",
-//        "pass-environment-to-command":
-//        [
-//          {
-//            "source": "entire-payload",
-//            "envname": "PAYLOAD"
-//          },
-//        ]
-//      }
-//    ]
+//
+//	[
+//	  {
+//	    "id": "push",
+//	    "execute-command": "bb2mm",
+//	    "command-working-directory": "/tmp",
+//	    "pass-environment-to-command":
+//	    [
+//	      {
+//	        "source": "entire-payload",
+//	        "envname": "PAYLOAD"
+//	      },
+//	    ]
+//	  }
+//	]
 var hookExtractCommandArgumentsForEnvTests = []struct {
 	exec                    string
 	args                    []Argument
@@ -436,6 +439,63 @@ func TestHooksLoadFromFile(t *testing.T) {
 		if (err == nil) != tt.ok {
 			t.Errorf("%s", err)
 		}
+	}
+}
+
+func TestHooksLoadYAMLLegacyNumericStrings(t *testing.T) {
+	for _, tt := range []struct{ scalar, want string }{
+		{"009000000", "9e+06"},
+		{"1.23456789012345", "1.2345679"},
+		{"16777217.0", "1.6777216e+07"},
+		{"18446744073709551616", "1.8446744e+19"},
+		{"18446744073709551615", "18446744073709551615"},
+		{"!!int 0755", "493"},
+		{"!!int 010", "8"},
+		{"'1.23456789012345'", "1.23456789012345"},
+	} {
+		t.Run(tt.scalar, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "hooks.yaml")
+			doc := "- id: " + tt.scalar + "\n  response-message: " + tt.scalar +
+				"\n  pass-arguments-to-command:\n    - source: string\n      name: " + tt.scalar + "\n"
+			if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var hooks Hooks
+			if err := hooks.LoadFromFile(path, false); err != nil || len(hooks) != 1 ||
+				hooks.Match(tt.want) == nil || hooks[0].ResponseMessage != tt.want ||
+				len(hooks[0].PassArgumentsToCommand) != 1 || hooks[0].PassArgumentsToCommand[0].Name != tt.want {
+				t.Fatalf("hooks = %#v, error = %v, want %q", hooks, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestHooksLoadErrorPreservesExistingHooks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hooks.yaml")
+	doc := "- id: replacement\n- id: later\n  success-http-response-code: invalid\n"
+	if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	backing := Hooks{{ID: "existing"}, {ID: "other"}}
+	hooks := backing[:1]
+	if err := hooks.LoadFromFile(path, false); err == nil || !reflect.DeepEqual(backing, Hooks{{ID: "existing"}, {ID: "other"}}) {
+		t.Fatalf("hooks = %#v, backing = %#v, error = %v", hooks, backing, err)
+	}
+}
+
+func TestHooksLoadLegacyUnicodeLineBreak(t *testing.T) {
+	for _, lineBreak := range []string{"\u0085", "\u2028", "\u2029"} {
+		t.Run(fmt.Sprintf("%U", []rune(lineBreak)[0]), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "hooks.yaml")
+			doc := "- id: legacy # comment" + lineBreak + "  response-message: preserved\n"
+			if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var hooks Hooks
+			if err := hooks.LoadFromFile(path, false); err != nil || len(hooks) != 1 || hooks[0].ID != "legacy" || hooks[0].ResponseMessage != "preserved" {
+				t.Fatalf("hooks = %#v, error = %v", hooks, err)
+			}
+		})
 	}
 }
 

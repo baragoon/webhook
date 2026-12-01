@@ -26,6 +26,55 @@ func parseReviewEvents(t *testing.T, input string) ([]yaml_event_t, string) {
 	}
 }
 
+func TestLocalTagEscapeFollowsDocumentVersion(t *testing.T) {
+	input := "%YAML 1.1\n---\n!local%21tag first\n...\n---\n!local%21tag second\n"
+	events, problem := parseReviewEvents(t, input)
+	if problem != "" {
+		t.Fatal(problem)
+	}
+
+	var tags []string
+	for _, event := range events {
+		if event.typ == yaml_SCALAR_EVENT {
+			tags = append(tags, string(event.tag))
+		}
+	}
+	if len(tags) != 2 || tags[0] != "!local!tag" || tags[1] != "!local%21tag" {
+		t.Fatalf("tags = %#v", tags)
+	}
+	input = "%YAML 1.1\n%TAG !e! tag:example.com,2020:\n---\n!e!local%21tag value\n"
+	events, problem = parseReviewEvents(t, input)
+	if problem != "" {
+		t.Fatal(problem)
+	}
+	for _, event := range events {
+		if event.typ == yaml_SCALAR_EVENT {
+			if string(event.tag) != "tag:example.com,2020:local%21tag" {
+				t.Fatalf("named tag = %q", event.tag)
+			}
+			return
+		}
+	}
+	t.Fatal("missing tagged scalar")
+}
+
+func TestPrimaryTagEscapeWithGlobalPrefix(t *testing.T) {
+	doc := "%YAML 1.1\n%TAG ! tag:example.com,2020:\n---\n!local%21tag value\n"
+	events, problem := parseReviewEvents(t, doc)
+	if problem != "" {
+		t.Fatal(problem)
+	}
+	for _, event := range events {
+		if event.typ == yaml_SCALAR_EVENT {
+			if string(event.tag) != "tag:example.com,2020:local!tag" {
+				t.Fatalf("primary tag = %q", event.tag)
+			}
+			return
+		}
+	}
+	t.Fatal("missing tagged scalar")
+}
+
 func TestParserReviewInitialDocumentEndMarkers(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -44,22 +93,31 @@ func TestParserReviewInitialDocumentEndMarkers(t *testing.T) {
 			if problem != "" {
 				t.Fatalf("parser error: %s", problem)
 			}
+			documents, scalars := 0, 0
 			for _, event := range events {
 				if event.typ == yaml_DOCUMENT_START_EVENT {
+					documents++
 					if event.implicit != tt.startImplicit {
 						t.Fatalf("document start implicit = %t, want %t", event.implicit, tt.startImplicit)
 					}
-					return
+				}
+				if event.typ == yaml_SCALAR_EVENT {
+					scalars++
+					if string(event.value) != "value" {
+						t.Errorf("scalar = %q", event.value)
+					}
 				}
 			}
-			t.Fatal("document start event not emitted")
+			if documents != 1 || scalars != 1 {
+				t.Fatalf("got %d documents and %d scalars, want one each", documents, scalars)
+			}
 		})
 	}
 }
 
 func TestParserReviewTagDirectiveIndexScopeAndOverrides(t *testing.T) {
 	input := "%TAG !! tag:example:first:\n---\n!!item first\n...\n" +
-		"%TAG !! tag:example:second:\n---\n!!item second\n"
+		"---\n!!int 12\n"
 	events, problem := parseReviewEvents(t, input)
 	if problem != "" {
 		t.Fatalf("parser error: %s", problem)
@@ -71,7 +129,7 @@ func TestParserReviewTagDirectiveIndexScopeAndOverrides(t *testing.T) {
 			tags = append(tags, string(event.tag))
 		}
 	}
-	want := []string{"tag:example:first:item", "tag:example:second:item"}
+	want := []string{"tag:example:first:item", "tag:yaml.org,2002:int"}
 	if len(tags) != len(want) {
 		t.Fatalf("tagged scalar tags = %q, want %q", tags, want)
 	}

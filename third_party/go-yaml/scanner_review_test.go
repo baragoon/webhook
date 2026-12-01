@@ -45,10 +45,21 @@ func TestScannerReviewTagURIHashAndComment(t *testing.T) {
 	if problem != "" {
 		t.Fatalf("scan comment after tag: %s", problem)
 	}
-	for _, token := range tokens {
-		if token.typ == yaml_TAG_TOKEN && string(token.suffix) != "tag:example.org,2026:item" {
-			t.Fatalf("tag before separated comment = %q", token.suffix)
+	tag = nil
+	tagIndex := -1
+	for i := range tokens {
+		if tokens[i].typ == yaml_TAG_TOKEN {
+			tag = &tokens[i]
+			tagIndex = i
+			break
 		}
+	}
+	if tag == nil || string(tag.suffix) != "tag:example.org,2026:item" {
+		t.Fatalf("tag before separated comment = %#v", tag)
+	}
+	if tagIndex+3 != len(tokens) || tokens[tagIndex+1].typ != yaml_SCALAR_TOKEN ||
+		string(tokens[tagIndex+1].value) != "value" || tokens[tagIndex+2].typ != yaml_STREAM_END_TOKEN {
+		t.Fatalf("tokens after tag = %#v", tokens[tagIndex+1:])
 	}
 }
 
@@ -78,12 +89,12 @@ func TestScannerReviewBOMBoundaries(t *testing.T) {
 func TestScannerReviewBlockScalarIndentationAndMarkers(t *testing.T) {
 	tests := []struct {
 		input string
-		want  string
+		want  interface{}
 	}{
 		{"---\n|\ntext\n", "text\n"},
 		{"---\n|\n---\nnext\n", ""},
-		{"- |\n  text\n    nested\n- done\n", "text\n  nested\n"},
-		{"outer:\n  value: |\n    text\n  sibling: done\n", "text\n"},
+		{"- |\n  text\n    nested\n- done\n", []interface{}{"text\n  nested\n", "done"}},
+		{"outer:\n  value: |\n    text\n  sibling: done\n", map[interface{}]interface{}{"outer": map[interface{}]interface{}{"value": "text\n", "sibling": "done"}}},
 	}
 	for _, tt := range tests {
 		var got interface{}
@@ -91,21 +102,8 @@ func TestScannerReviewBlockScalarIndentationAndMarkers(t *testing.T) {
 			t.Errorf("%q: %v", tt.input, err)
 			continue
 		}
-		switch value := got.(type) {
-		case string:
-			if value != tt.want {
-				t.Errorf("%q: scalar = %q, want %q", tt.input, value, tt.want)
-			}
-		case []interface{}:
-			if len(value) != 2 || value[0] != tt.want {
-				t.Errorf("%q: sequence = %#v", tt.input, value)
-			}
-		case map[interface{}]interface{}:
-			if value["outer"].(map[interface{}]interface{})["value"] != tt.want {
-				t.Errorf("%q: mapping = %#v", tt.input, value)
-			}
-		default:
-			t.Errorf("%q: unexpected result %#v", tt.input, got)
+		if !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%q: got %#v, want %#v", tt.input, got, tt.want)
 		}
 	}
 }

@@ -27,7 +27,7 @@ import (
 	"sort"
 	"strconv"
 
-	"go.yaml.in/yaml/v2"
+	"github.com/baragoon/webhook/third_party/go-yaml"
 )
 
 // Marshal marshals obj into JSON using stdlib json.Marshal, and then converts JSON to YAML using JSONToYAML (see that method for more reference)
@@ -45,6 +45,8 @@ type JSONOpt func(*json.Decoder) *json.Decoder
 
 // Unmarshal first converts the given YAML to JSON, and then unmarshals the JSON into obj. Options for the
 // standard library json.Decoder can be optionally specified, e.g. to decode untyped numbers into json.Number instead of float64, or to disallow unknown fields (but for that purpose, see also UnmarshalStrict). obj must be a non-nil pointer.
+// Only the first YAML document is decoded; later input is not fully validated,
+// although read-ahead may report errors beyond the first document.
 //
 // Important notes about the Unmarshal logic:
 //
@@ -56,7 +58,15 @@ type JSONOpt func(*json.Decoder) *json.Decoder
 //   - YAML non-string keys, e.g. ints, bools and floats, are converted to strings implicitly during the YAML to JSON conversion process.
 //   - There are no compatibility guarantees for returned error values.
 func Unmarshal(yamlBytes []byte, obj interface{}, opts ...JSONOpt) error {
-	return unmarshal(yamlBytes, obj, false, opts...)
+	return unmarshal(yamlBytes, obj, false, false, opts...)
+}
+
+// UnmarshalWithLegacyFloatStrings preserves ghodss/yaml's float-to-string
+// conversion, tagged integer parsing, and line-break handling for applications
+// migrating YAML configurations. Like Unmarshal, it decodes only the first
+// document and does not fully validate later input.
+func UnmarshalWithLegacyFloatStrings(yamlBytes []byte, obj interface{}) error {
+	return unmarshal(yamlBytes, obj, false, true)
 }
 
 // UnmarshalStrict is similar to Unmarshal (please read its documentation for reference), with the following exceptions:
@@ -65,7 +75,7 @@ func Unmarshal(yamlBytes []byte, obj interface{}, opts ...JSONOpt) error {
 //   - If obj, or any of its recursive children, is a struct, presence of fields in the serialized data unknown to the struct will yield an error.
 func UnmarshalStrict(yamlBytes []byte, obj interface{}, opts ...JSONOpt) error {
 	opts = append(append([]JSONOpt(nil), opts...), DisallowUnknownFields)
-	return unmarshal(yamlBytes, obj, true, opts...)
+	return unmarshal(yamlBytes, obj, true, false, opts...)
 }
 
 func unmarshalYAML(data []byte, obj interface{}) error {
@@ -76,20 +86,46 @@ func unmarshalYAMLStrict(data []byte, obj interface{}) error {
 	return yaml.UnmarshalForJSON(data, obj, true)
 }
 
+func unmarshalYAMLLegacy(data []byte, obj interface{}) error {
+	return yaml.UnmarshalForJSONWithLegacyIntegers(data, obj, false)
+}
+
 // unmarshal unmarshals the given YAML byte stream into the given interface,
 // optionally performing the unmarshalling strictly
-func unmarshal(yamlBytes []byte, obj interface{}, strict bool, opts ...JSONOpt) error {
+func unmarshal(yamlBytes []byte, obj interface{}, strict, legacyFloatStrings bool, opts ...JSONOpt) error {
 	jsonTarget := reflect.ValueOf(obj)
+	var selfReferences []reflect.Value
 
 	unmarshalFn := unmarshalYAML
 	if strict {
 		unmarshalFn = unmarshalYAMLStrict
+	} else if legacyFloatStrings {
+		unmarshalFn = unmarshalYAMLLegacy
 	}
-	jsonBytes, err := yamlToJSONTarget(yamlBytes, &jsonTarget, unmarshalFn, strict)
+	jsonBytes, err := yamlToJSONTarget(yamlBytes, &jsonTarget, unmarshalFn, strict, legacyFloatStrings, &selfReferences)
 	if err != nil {
 		return fmt.Errorf("error converting YAML to JSON: %w", err)
 	}
 
+	// Some JSON decoders recurse indefinitely on an interface containing a
+	// pointer to itself. Temporarily replace it with a typed nil pointer, which
+	// decodes as an empty interface and lets us recognize untouched values.
+	originals := make(map[uintptr]interface{}, len(selfReferences))
+	for _, v := range selfReferences {
+		ptr := v.Addr().Pointer()
+		if _, ok := originals[ptr]; !ok {
+			originals[ptr] = v.Interface()
+			v.Set(reflect.Zero(v.Elem().Type()))
+		}
+	}
+	defer func() {
+		for _, v := range selfReferences {
+			original := reflect.ValueOf(originals[v.Addr().Pointer()])
+			if !v.IsNil() && v.Elem().Type() == original.Type() && v.Elem().IsNil() {
+				v.Set(original)
+			}
+		}
+	}()
 	err = jsonUnmarshal(bytes.NewReader(jsonBytes), obj, opts...)
 	if err != nil {
 		return fmt.Errorf("error unmarshaling JSON: %w", err)
@@ -143,6 +179,8 @@ func JSONToYAML(j []byte) ([]byte, error) {
 
 // YAMLToJSON converts YAML to JSON. Since JSON is a subset of YAML,
 // passing JSON through this method should be a no-op.
+// Only the first YAML document is converted; later input is not fully
+// validated, although read-ahead may report errors beyond the first document.
 //
 // Some things YAML can do that are not supported by JSON:
 //   - In YAML you can have binary and null keys in your maps. These are invalid
@@ -160,16 +198,16 @@ func JSONToYAML(j []byte) ([]byte, error) {
 // - Unlike Unmarshal, all integers, up to 64 bits, are preserved during this round-trip.
 // - There are no compatibility guarantees for returned error values.
 func YAMLToJSON(y []byte) ([]byte, error) {
-	return yamlToJSONTarget(y, nil, unmarshalYAML, false)
+	return yamlToJSONTarget(y, nil, unmarshalYAML, false, false, nil)
 }
 
 // YAMLToJSONStrict is like YAMLToJSON but enables strict YAML decoding,
 // returning an error on any duplicate field names.
 func YAMLToJSONStrict(y []byte) ([]byte, error) {
-	return yamlToJSONTarget(y, nil, unmarshalYAMLStrict, true)
+	return yamlToJSONTarget(y, nil, unmarshalYAMLStrict, true, false, nil)
 }
 
-func yamlToJSONTarget(yamlBytes []byte, jsonTarget *reflect.Value, unmarshalFn func([]byte, interface{}) error, strict bool) ([]byte, error) {
+func yamlToJSONTarget(yamlBytes []byte, jsonTarget *reflect.Value, unmarshalFn func([]byte, interface{}) error, strict, legacyFloatStrings bool, selfReferences *[]reflect.Value) ([]byte, error) {
 	// Convert the YAML to an object.
 	var yamlObj interface{}
 	err := unmarshalFn(yamlBytes, &yamlObj)
@@ -181,7 +219,7 @@ func yamlToJSONTarget(yamlBytes []byte, jsonTarget *reflect.Value, unmarshalFn f
 	// can have non-string keys in YAML). So, convert the YAML-compatible object
 	// to a JSON-compatible object, failing with an error if irrecoverable
 	// incompatibilties happen along the way.
-	jsonObj, err := convertToJSONableObject(yamlObj, jsonTarget, strict)
+	jsonObj, err := convertToJSONableObject(yamlObj, jsonTarget, strict, legacyFloatStrings, selfReferences)
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +232,37 @@ func yamlToJSONTarget(yamlBytes []byte, jsonTarget *reflect.Value, unmarshalFn f
 	return jsonBytes, nil
 }
 
-func convertToJSONableObject(yamlObj interface{}, jsonTarget *reflect.Value, strict bool) (interface{}, error) {
+type orderedJSONEntry struct {
+	key   string
+	value interface{}
+}
+
+type orderedJSONObject []orderedJSONEntry
+
+func (object orderedJSONObject) MarshalJSON() ([]byte, error) {
+	var out bytes.Buffer
+	out.WriteByte('{')
+	for i, entry := range object {
+		if i > 0 {
+			out.WriteByte(',')
+		}
+		key, err := json.Marshal(entry.key)
+		if err != nil {
+			return nil, err
+		}
+		value, err := json.Marshal(entry.value)
+		if err != nil {
+			return nil, err
+		}
+		out.Write(key)
+		out.WriteByte(':')
+		out.Write(value)
+	}
+	out.WriteByte('}')
+	return out.Bytes(), nil
+}
+
+func convertToJSONableObject(yamlObj interface{}, jsonTarget *reflect.Value, strict, legacyFloatStrings bool, selfReferences *[]reflect.Value) (interface{}, error) {
 	var err error
 
 	if yamlObj == nil {
@@ -205,15 +273,24 @@ func convertToJSONableObject(yamlObj interface{}, jsonTarget *reflect.Value, str
 	// decoding into the value, we're just checking if the ultimate target is a
 	// string.
 	if jsonTarget != nil {
-		jsonUnmarshaler, textUnmarshaler, pointerValue, err := indirect(*jsonTarget, false)
+		hasHook, pointerValue, err := indirect(*jsonTarget, false)
 		if err != nil {
 			return nil, err
 		}
 		// We have a JSON or Text Umarshaler at this level, so we can't be trying
 		// to decode into a string.
-		if jsonUnmarshaler != nil || textUnmarshaler != nil {
+		if hasHook {
 			jsonTarget = nil
 		} else {
+			if selfReferences != nil && pointerValue.Kind() == reflect.Interface && !pointerValue.IsNil() {
+				p := pointerValue.Elem()
+				if p.Kind() == reflect.Ptr && !p.IsNil() && p.Elem() == pointerValue {
+					if !pointerValue.CanSet() {
+						return nil, fmt.Errorf("cannot decode into unsettable self-referential interface")
+					}
+					*selfReferences = append(*selfReferences, pointerValue)
+				}
+			}
 			jsonTarget = &pointerValue
 		}
 	}
@@ -242,6 +319,7 @@ func convertToJSONableObject(yamlObj interface{}, jsonTarget *reflect.Value, str
 		}
 		var matchedFields map[int]matchedField
 		var integerKeys map[interface{}]matchedField
+		var textKeys bool
 		seenJSONKeys := make(map[string]int)
 		if fields != nil {
 			matchedFields = make(map[int]matchedField)
@@ -249,7 +327,8 @@ func convertToJSONableObject(yamlObj interface{}, jsonTarget *reflect.Value, str
 		if jsonTarget != nil && (*jsonTarget).Kind() == reflect.Map {
 			keyType := (*jsonTarget).Type().Key()
 			textType := reflect.TypeOf((*encoding.TextUnmarshaler)(nil)).Elem()
-			if !reflect.PointerTo(keyType).Implements(textType) {
+			textKeys = reflect.PointerTo(keyType).Implements(textType)
+			if !textKeys {
 				switch keyType.Kind() {
 				case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 					reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
@@ -292,7 +371,11 @@ func convertToJSONableObject(yamlObj interface{}, jsonTarget *reflect.Value, str
 				// Stolen from go-yaml to use the same conversion to string as
 				// the go-yaml library uses to convert float to string when
 				// Marshaling.
-				s := strconv.FormatFloat(typedKey, 'g', -1, 64)
+				bits := 64
+				if legacyFloatStrings {
+					bits = 32
+				}
+				s := strconv.FormatFloat(typedKey, 'g', -1, bits)
 				switch s {
 				case "+Inf":
 					s = ".inf"
@@ -364,7 +447,7 @@ func convertToJSONableObject(yamlObj interface{}, jsonTarget *reflect.Value, str
 							break
 						}
 						// Do case-insensitive comparison.
-						if f == nil && ff.equalFold(ff.nameBytes, keyBytes) {
+						if f == nil && !ff.caseStrict && ff.equalFold(ff.nameBytes, keyBytes) {
 							f = ff
 							fieldIndex = i
 						}
@@ -382,7 +465,7 @@ func convertToJSONableObject(yamlObj interface{}, jsonTarget *reflect.Value, str
 						// Find the reflect.Value of the most preferential
 						// struct field.
 						jtf := fieldByIndex(t, f.index)
-						strMap[keyString], err = convertToJSONableObject(v, &jtf, strict)
+						strMap[keyString], err = convertToJSONableObject(v, &jtf, strict, legacyFloatStrings, selfReferences)
 						if err != nil {
 							return nil, err
 						}
@@ -392,17 +475,34 @@ func convertToJSONableObject(yamlObj interface{}, jsonTarget *reflect.Value, str
 					// Create a zero value of the map's element type to use as
 					// the JSON target.
 					jtv := reflect.New(t.Type().Elem()).Elem()
-					strMap[keyString], err = convertToJSONableObject(v, &jtv, strict)
+					strMap[keyString], err = convertToJSONableObject(v, &jtv, strict, legacyFloatStrings, selfReferences)
 					if err != nil {
 						return nil, err
 					}
 					continue
 				}
 			}
-			strMap[keyString], err = convertToJSONableObject(v, nil, strict)
+			strMap[keyString], err = convertToJSONableObject(v, nil, strict, legacyFloatStrings, selfReferences)
 			if err != nil {
 				return nil, err
 			}
+		}
+		if textKeys && hasMerged {
+			keys := make([]string, 0, len(strMap))
+			for key := range strMap {
+				keys = append(keys, key)
+			}
+			sort.Slice(keys, func(i, j int) bool {
+				if seenJSONKeys[keys[i]] != seenJSONKeys[keys[j]] {
+					return seenJSONKeys[keys[i]] > seenJSONKeys[keys[j]]
+				}
+				return keys[i] < keys[j]
+			})
+			object := make(orderedJSONObject, 0, len(keys))
+			for _, key := range keys {
+				object = append(object, orderedJSONEntry{key: key, value: strMap[key]})
+			}
+			return object, nil
 		}
 		return strMap, nil
 	case []interface{}:
@@ -442,7 +542,7 @@ func convertToJSONableObject(yamlObj interface{}, jsonTarget *reflect.Value, str
 				element := existing.Index(i)
 				target = &element
 			}
-			arr[i], err = convertToJSONableObject(v, target, strict)
+			arr[i], err = convertToJSONableObject(v, target, strict, legacyFloatStrings, selfReferences)
 			if err != nil {
 				return nil, err
 			}
@@ -461,7 +561,11 @@ func convertToJSONableObject(yamlObj interface{}, jsonTarget *reflect.Value, str
 			case int64:
 				s = strconv.FormatInt(typedVal, 10)
 			case float64:
-				s = strconv.FormatFloat(typedVal, 'g', -1, 64)
+				bits := 64
+				if legacyFloatStrings {
+					bits = 32
+				}
+				s = strconv.FormatFloat(typedVal, 'g', -1, bits)
 			case uint64:
 				s = strconv.FormatUint(typedVal, 10)
 			case bool:

@@ -26,7 +26,7 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/ghodss/yaml"
+	"github.com/baragoon/webhook/third_party/sigs-yaml"
 )
 
 // Constants used to specify the parameter source
@@ -744,7 +744,12 @@ type Hooks []Hook
 // LoadFromFile attempts to load hooks from the specified file, which
 // can be either JSON or YAML.  The asTemplate parameter causes the file
 // contents to be parsed as a Go text/template prior to unmarshalling.
+// Only the first document is loaded; later input is not fully validated,
+// although read-ahead may report errors beyond the first document.
 func (h *Hooks) LoadFromFile(path string, asTemplate bool) error {
+	if h == nil {
+		return fmt.Errorf("cannot load hooks into a nil receiver")
+	}
 	if path == "" {
 		return nil
 	}
@@ -778,7 +783,12 @@ func (h *Hooks) LoadFromFile(path string, asTemplate bool) error {
 		file = buf.Bytes()
 	}
 
-	return yaml.Unmarshal(file, h)
+	var loaded Hooks
+	if err := yaml.UnmarshalWithLegacyFloatStrings(file, &loaded); err != nil {
+		return err
+	}
+	*h = loaded
+	return nil
 }
 
 // Append appends hooks unless the new hooks contain a hook with an ID that already exists

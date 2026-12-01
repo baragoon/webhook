@@ -20,6 +20,8 @@ import (
 // MapSlice encodes and decodes as a YAML map.
 // The order of keys is preserved when encoding. When decoding merges,
 // explicit entries precede merged defaults, regardless of the merge position.
+// Decoding can discard key tags and spellings; distinct source keys may then
+// become identical and cannot be re-encoded as a map without modification.
 type MapSlice []MapItem
 
 // MapItem is an item in a MapSlice.
@@ -48,6 +50,8 @@ type Marshaler interface {
 
 // Unmarshal decodes the first document found within the in byte slice
 // and assigns decoded values into the out value.
+// Later input is not fully validated, though read-ahead may report errors
+// encountered beyond the first document.
 //
 // Maps and pointers (to a struct, string, int, etc) are accepted as out
 // values. If an internal pointer within a struct is not initialized,
@@ -95,7 +99,7 @@ func UnmarshalStrict(in []byte, out interface{}) (err error) {
 // UnmarshalWithStringTimestampKeys preserves timestamp key spellings for
 // consumers that convert YAML mappings to JSON objects.
 func UnmarshalWithStringTimestampKeys(in []byte, out interface{}, strict bool) error {
-	return unmarshalWithOptions(in, out, strict, true, false)
+	return unmarshalWithOptions(in, out, strict, true, false, false)
 }
 
 // JSONMergeKey records the precedence of a key inherited from a YAML merge.
@@ -107,7 +111,13 @@ type JSONMergeKey struct {
 // UnmarshalForJSON preserves timestamp spelling and annotates merged mapping
 // keys so JSON adapters can apply destination-specific field precedence.
 func UnmarshalForJSON(in []byte, out interface{}, strict bool) error {
-	return unmarshalWithOptions(in, out, strict, true, true)
+	return unmarshalWithOptions(in, out, strict, true, true, false)
+}
+
+// UnmarshalForJSONWithLegacyIntegers also preserves legacy tagged integer and
+// line-break handling.
+func UnmarshalForJSONWithLegacyIntegers(in []byte, out interface{}, strict bool) error {
+	return unmarshalWithOptions(in, out, strict, true, true, true)
 }
 
 // A Decoder reads and decodes YAML values from an input stream.
@@ -121,6 +131,8 @@ type Decoder struct {
 //
 // The decoder introduces its own buffering and may read
 // data from r beyond the YAML values requested.
+// When a complete document ends with an explicit document-end marker, a reader
+// error immediately following the marker is reported by the next Decode call.
 func NewDecoder(r io.Reader) *Decoder {
 	return &Decoder{
 		parser: newParserFromReader(r),
@@ -169,17 +181,24 @@ func (dec *Decoder) parseDocument() (node *node, err error) {
 }
 
 func unmarshal(in []byte, out interface{}, strict bool) (err error) {
-	return unmarshalWithOptions(in, out, strict, false, false)
+	return unmarshalWithOptions(in, out, strict, false, false, false)
 }
 
-func unmarshalWithOptions(in []byte, out interface{}, strict, stringTimestampKeys, jsonMergeKeys bool) (err error) {
+func unmarshalWithOptions(in []byte, out interface{}, strict, stringTimestampKeys, jsonMergeKeys, legacyIntegers bool) (err error) {
 	defer handleErr(&err)
 	d := newDecoder(strict)
 	d.stringTimestampKeys = stringTimestampKeys
 	d.jsonMergeKeys = jsonMergeKeys
+	d.legacyIntegers = legacyIntegers
 	p := newParser(in)
+	p.parser.scanner_legacy = legacyIntegers
+	p.parser.scanner_yaml11 = legacyIntegers
 	defer p.destroy()
 	node := p.parse()
+	if p.parser.pending_reader_problem != "" {
+		yaml_parser_set_reader_error(&p.parser, p.parser.pending_reader_problem, p.parser.pending_reader_offset, p.parser.pending_reader_value)
+		p.fail()
+	}
 	if node != nil {
 		v := reflect.ValueOf(out)
 		if v.Kind() == reflect.Ptr && !v.IsNil() {
@@ -388,16 +407,20 @@ func getStructInfo(st reflect.Type) (*structInfo, error) {
 
 		info := fieldInfo{Num: i}
 
-		tag := field.Tag.Get("yaml")
-		if tag == "" && !strings.Contains(string(field.Tag), ":") {
-			tag = string(field.Tag)
-		}
-		if tag == "-" {
-			continue
-		}
-
+		tag := yamlFieldTag(field)
 		inline := false
 		fields := strings.Split(tag, ",")
+		if fields[0] == "-" {
+			continue
+		}
+		if field.PkgPath != "" {
+			for _, flag := range fields[1:] {
+				inline = inline || flag == "inline"
+			}
+			if !inline || field.Type.Kind() == reflect.Map {
+				continue
+			}
+		}
 		if len(fields) > 1 {
 			for _, flag := range fields[1:] {
 				switch flag {
@@ -413,10 +436,6 @@ func getStructInfo(st reflect.Type) (*structInfo, error) {
 			}
 			tag = fields[0]
 		}
-		if field.PkgPath != "" && (!inline || field.Type.Kind() == reflect.Map) {
-			continue
-		}
-
 		if inline {
 			switch field.Type.Kind() {
 			case reflect.Map:
@@ -487,6 +506,14 @@ func getStructInfo(st reflect.Type) (*structInfo, error) {
 	return sinfo, nil
 }
 
+func yamlFieldTag(field reflect.StructField) string {
+	tag := field.Tag.Get("yaml")
+	if tag == "" && !strings.Contains(string(field.Tag), ":") {
+		tag = string(field.Tag)
+	}
+	return tag
+}
+
 // IsZeroer is used to check whether an object is zero to
 // determine whether it should be omitted when marshaling
 // with the omitempty flag. One notable implementation
@@ -498,14 +525,16 @@ type IsZeroer interface {
 
 func isZero(v reflect.Value) bool {
 	kind := v.Kind()
-	if z, ok := v.Interface().(IsZeroer); ok {
-		if (kind == reflect.Ptr || kind == reflect.Interface) && v.IsNil() {
-			return true
+	if v.CanInterface() {
+		if z, ok := v.Interface().(IsZeroer); ok {
+			if (kind == reflect.Ptr || kind == reflect.Interface) && v.IsNil() {
+				return true
+			}
+			if kind == reflect.Interface && v.Elem().Kind() == reflect.Ptr && v.Elem().IsNil() {
+				return true
+			}
+			return z.IsZero()
 		}
-		if kind == reflect.Interface && v.Elem().Kind() == reflect.Ptr && v.Elem().IsNil() {
-			return true
-		}
-		return z.IsZero()
 	}
 	switch kind {
 	case reflect.String:
@@ -527,8 +556,23 @@ func isZero(v reflect.Value) bool {
 	case reflect.Struct:
 		vt := v.Type()
 		for i := v.NumField() - 1; i >= 0; i-- {
-			if vt.Field(i).PkgPath != "" {
-				continue // Private field
+			field := vt.Field(i)
+			tag := yamlFieldTag(field)
+			name, _, _ := strings.Cut(tag, ",")
+			if name == "-" {
+				continue
+			}
+			if field.PkgPath != "" {
+				inline := false
+				if field.Anonymous && field.Type.Kind() == reflect.Struct {
+					fields := strings.Split(tag, ",")
+					for _, option := range fields[1:] {
+						inline = inline || option == "inline"
+					}
+				}
+				if !inline {
+					continue
+				}
 			}
 			if !isZero(v.Field(i)) {
 				return false
