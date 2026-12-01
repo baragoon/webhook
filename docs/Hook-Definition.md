@@ -2,10 +2,13 @@
 
 Hooks are defined as objects in the JSON or YAML hooks configuration file. Please note that in order to be considered valid, a hook object must contain the `id` and `execute-command` properties. All other properties are considered optional.
 
-Before upgrading, quote the previously served string values of numeric YAML
-values used in string fields, including hook IDs and static command arguments.
-Numeric conversion may otherwise change these values, particularly for large
-numbers. Do not quote fields that require numbers, such as HTTP status codes.
+Quote numeric YAML values used in string fields, including hook IDs and static
+command arguments, to preserve their exact spelling. For an existing hook ID,
+quote the value previously served by its endpoint to keep that endpoint; quote
+the original YAML spelling only when intentionally changing the ID. Unquoted
+floating-point values retain the legacy conversion, which can round large or
+precise values. Do not quote fields that require numbers, such as HTTP status
+codes.
 
 If using YAML merges (`<<`), check all hook fields for conflicts, including
 case variants such as `ID` and `id`. Resolve each conflict by setting one
