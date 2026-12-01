@@ -1447,6 +1447,9 @@ func yaml_parser_scan_to_next_token(parser *yaml_parser_t) bool {
 			if parser.flow_level > 0 {
 				return yaml_parser_set_scanner_error(parser, "", parser.mark, "unexpected byte order mark in flow collection")
 			}
+			if parser.last_token == yaml_VERSION_DIRECTIVE_TOKEN || parser.last_token == yaml_TAG_DIRECTIVE_TOKEN {
+				return yaml_parser_set_scanner_error(parser, "", parser.mark, "unexpected byte order mark after directive")
+			}
 			bomBeforeDocument = bomBeforeDocument || parser.tokens_parsed > 1
 			skip(parser)
 			parser.mark.column--
@@ -2008,7 +2011,7 @@ func yaml_parser_scan_tag_uri(parser *yaml_parser_t, directive, shorthand bool, 
 		parser.buffer[parser.buffer_pos] == '&' || parser.buffer[parser.buffer_pos] == '=' ||
 		parser.buffer[parser.buffer_pos] == '+' || parser.buffer[parser.buffer_pos] == '$' ||
 		parser.buffer[parser.buffer_pos] == ',' || parser.buffer[parser.buffer_pos] == '.' ||
-		parser.buffer[parser.buffer_pos] == '!' || parser.buffer[parser.buffer_pos] == '~' ||
+		parser.buffer[parser.buffer_pos] == '!' || parser.buffer[parser.buffer_pos] == '#' || parser.buffer[parser.buffer_pos] == '~' ||
 		parser.buffer[parser.buffer_pos] == '*' || parser.buffer[parser.buffer_pos] == '\'' ||
 		parser.buffer[parser.buffer_pos] == '(' || parser.buffer[parser.buffer_pos] == ')' ||
 		parser.buffer[parser.buffer_pos] == '[' || parser.buffer[parser.buffer_pos] == ']' ||
@@ -2330,8 +2333,15 @@ func yaml_parser_scan_block_scalar_breaks(parser *yaml_parser_t, indent *int, br
 		if *indent < parser.indent+1 {
 			*indent = parser.indent + 1
 		}
-		if *indent < 1 {
-			*indent = 1
+		if *indent == 0 && parser.mark.column == 0 {
+			if parser.unread < 4 && !yaml_parser_update_buffer(parser, 4) {
+				return false
+			}
+			p := parser.buffer[parser.buffer_pos:]
+			if p[0] == '-' && p[1] == '-' && p[2] == '-' && is_blankz(p, 3) ||
+				p[0] == '.' && p[1] == '.' && p[2] == '.' && is_blankz(p, 3) {
+				*indent = 1
+			}
 		}
 	}
 	return true
@@ -2616,7 +2626,7 @@ func yaml_parser_scan_plain_scalar(parser *yaml_parser_t, token *yaml_token_t) b
 				return false
 			}
 			pos := parser.buffer_pos + 3
-			if parser.buffer[pos] == '#' || is_blankz(parser.buffer, pos) || parser.buffer[pos] == '-' && parser.buffer[pos+1] == '-' && parser.buffer[pos+2] == '-' && is_blankz(parser.buffer, pos+3) {
+			if parser.buffer[pos] == '#' || parser.buffer[pos] == '%' || is_blankz(parser.buffer, pos) || parser.buffer[pos] == '-' && parser.buffer[pos+1] == '-' && parser.buffer[pos+2] == '-' && is_blankz(parser.buffer, pos+3) {
 				break
 			}
 		}

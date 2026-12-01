@@ -17,6 +17,7 @@ anchors, tags, map merging, etc. Unmarshal reads only the first document;
 use repeated calls to Decoder.Decode for multi-document streams. Base-60
 floats from YAML 1.1 are purposefully not supported since they're a poor
 design and are gone in YAML 1.2.
+Documents after the first must start with an explicit `---` marker.
 Documents explicitly declaring `%YAML 1.2` are rejected by the parser.
 For explicitly declared `%YAML 1.1` documents, `!!int` values must follow
 YAML 1.1 integer syntax; without a version directive, the compatibility

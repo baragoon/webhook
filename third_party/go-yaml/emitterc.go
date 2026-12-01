@@ -3,6 +3,7 @@ package yaml
 import (
 	"bytes"
 	"fmt"
+	"unicode/utf8"
 )
 
 // Flush the buffer if needed.
@@ -450,6 +451,9 @@ func yaml_emitter_emit_document_end(emitter *yaml_emitter_t, event *yaml_event_t
 		return false
 	}
 	emitter.state = yaml_EMIT_DOCUMENT_START_STATE
+	for i := range emitter.tag_directives {
+		emitter.tag_directives[i] = yaml_tag_directive_t{}
+	}
 	emitter.tag_directives = emitter.tag_directives[:0]
 	return true
 }
@@ -617,7 +621,10 @@ func yaml_emitter_emit_block_mapping_key(emitter *yaml_emitter_t, event *yaml_ev
 	if !yaml_emitter_write_indent(emitter) {
 		return false
 	}
-	if yaml_emitter_check_simple_key(emitter) {
+	empty_plain_scalar_key := event.typ == yaml_SCALAR_EVENT && len(event.value) == 0 &&
+		(event.scalar_style() == yaml_ANY_SCALAR_STYLE || event.scalar_style() == yaml_PLAIN_SCALAR_STYLE)
+	if yaml_emitter_check_simple_key(emitter) &&
+		!empty_plain_scalar_key {
 		emitter.states = append(emitter.states, yaml_EMIT_BLOCK_MAPPING_SIMPLE_VALUE_STATE)
 		return yaml_emitter_emit_node(emitter, event, false, false, true, true)
 	}
@@ -820,11 +827,12 @@ func yaml_emitter_select_scalar_style(emitter *yaml_emitter_t, event *yaml_event
 	}
 
 	if style == yaml_PLAIN_SCALAR_STYLE {
-		if emitter.flow_level > 0 && !emitter.scalar_data.flow_plain_allowed ||
+		if len(emitter.scalar_data.value) == 0 {
+			if !emitter.mapping_context && (emitter.flow_level > 0 || emitter.simple_key_context) {
+				style = yaml_SINGLE_QUOTED_SCALAR_STYLE
+			}
+		} else if emitter.flow_level > 0 && !emitter.scalar_data.flow_plain_allowed ||
 			emitter.flow_level == 0 && !emitter.scalar_data.block_plain_allowed {
-			style = yaml_SINGLE_QUOTED_SCALAR_STYLE
-		}
-		if len(emitter.scalar_data.value) == 0 && (emitter.flow_level > 0 || emitter.simple_key_context) {
 			style = yaml_SINGLE_QUOTED_SCALAR_STYLE
 		}
 		if no_tag && !event.implicit {
@@ -973,6 +981,13 @@ func yaml_emitter_analyze_anchor(emitter *yaml_emitter_t, anchor []byte, alias b
 func yaml_emitter_analyze_tag(emitter *yaml_emitter_t, tag []byte) bool {
 	if len(tag) == 0 {
 		return yaml_emitter_set_emitter_error(emitter, "tag value must not be empty")
+	}
+	if !utf8.Valid(tag) {
+		return yaml_emitter_set_emitter_error(emitter, "tag value must be valid UTF-8")
+	}
+	if len(tag) == 1 && tag[0] == '!' {
+		emitter.tag_data.handle = tag
+		return true
 	}
 	for i := 0; i < len(emitter.tag_directives); i++ {
 		tag_directive := &emitter.tag_directives[i]
@@ -1155,7 +1170,8 @@ func yaml_emitter_analyze_event(emitter *yaml_emitter_t, event *yaml_event_t) bo
 				return false
 			}
 		}
-		if len(event.tag) > 0 && (emitter.canonical || (!event.implicit && !event.quoted_implicit)) {
+		if len(event.tag) > 0 && (emitter.canonical || (!event.implicit && !event.quoted_implicit) ||
+			len(event.tag) == 1 && event.tag[0] == '!') {
 			if !yaml_emitter_analyze_tag(emitter, event.tag) {
 				return false
 			}
@@ -1410,6 +1426,9 @@ func yaml_emitter_write_single_quoted_scalar(emitter *yaml_emitter_t, value []by
 			spaces = false
 			breaks = false
 		}
+	}
+	if breaks && !yaml_emitter_write_indent(emitter) {
+		return false
 	}
 	if !yaml_emitter_write_indicator(emitter, []byte{'\''}, false, false, false) {
 		return false

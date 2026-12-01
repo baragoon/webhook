@@ -536,7 +536,6 @@ type yaml_parser_t struct {
 	input_pos              int
 	read_error             error
 	last_token             yaml_token_type_t
-	explicit_document_end  bool
 	pending_reader_problem string
 	pending_reader_offset  int
 	pending_reader_value   int
@@ -577,10 +576,11 @@ type yaml_parser_t struct {
 
 	// Parser stuff
 
-	state          yaml_parser_state_t    // The current parser state.
-	states         []yaml_parser_state_t  // The parser states stack.
-	marks          []yaml_mark_t          // The stack of marks.
-	tag_directives []yaml_tag_directive_t // The list of TAG directives.
+	state                    yaml_parser_state_t    // The current parser state.
+	states                   []yaml_parser_state_t  // The parser states stack.
+	marks                    []yaml_mark_t          // The stack of marks.
+	tag_directives           []yaml_tag_directive_t // The list of TAG directives.
+	tag_directives_by_handle map[string]int
 
 	// Dumper stuff
 
