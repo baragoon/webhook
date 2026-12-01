@@ -1912,7 +1912,6 @@ func TestFlowTimestampAndFloat32Keys(t *testing.T) {
 
 func TestBOMAtExplicitDocumentBoundaries(t *testing.T) {
 	for _, doc := range []string{
-		"first\n...\n\ufeffsecond\n",
 		"first\n...\n\ufeff---\nsecond\n",
 	} {
 		decoder := NewDecoder(strings.NewReader(doc))
@@ -1951,36 +1950,20 @@ func TestBOMBeforeDocumentEnd(t *testing.T) {
 	}
 }
 
-func TestBareDocumentAfterExplicitEnd(t *testing.T) {
+func TestBareDocumentAfterExplicitEndRejected(t *testing.T) {
 	for _, doc := range []string{
 		"first\n...\nsecond\n",
 		"first\n...\n# comment\n...\nsecond\n",
 		"first\n...\n\ufeffsecond\n",
-	} {
-		decoder := NewDecoder(strings.NewReader(doc))
-		var first, second string
-		if err := decoder.Decode(&first); err != nil {
-			t.Fatalf("%q first: %v", doc, err)
-		}
-		if err := decoder.Decode(&second); err != nil || first != "first" || second != "second" {
-			t.Errorf("%q = %q, %q, %v", doc, first, second, err)
-		}
-	}
-	for _, doc := range []string{
 		"{first: one}\n{second: two}\n",
 		"{first: one}\n...\n{second: two}\n{third: three}\n",
 	} {
 		decoder := NewDecoder(strings.NewReader(doc))
-		var value map[string]string
+		var value interface{}
 		if err := decoder.Decode(&value); err != nil {
 			t.Fatalf("%q first: %v", doc, err)
 		}
-		if strings.Contains(doc, "...") {
-			if err := decoder.Decode(&value); err != nil {
-				t.Fatalf("%q second: %v", doc, err)
-			}
-		}
-		if err := decoder.Decode(&value); err == nil || errors.Is(err, io.EOF) {
+		if err := decoder.Decode(&value); err == nil || !strings.Contains(err.Error(), "did not find expected <document start>") {
 			t.Errorf("%q: expected an error rejecting the bare document, got %v", doc, err)
 		}
 	}

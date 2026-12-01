@@ -536,7 +536,6 @@ type yaml_parser_t struct {
 	input_pos              int
 	read_error             error
 	last_token             yaml_token_type_t
-	explicit_document_end  bool
 	pending_reader_problem string
 	pending_reader_offset  int
 	pending_reader_value   int

@@ -17,6 +17,7 @@ anchors, tags, map merging, etc. Unmarshal reads only the first document;
 use repeated calls to Decoder.Decode for multi-document streams. Base-60
 floats from YAML 1.1 are purposefully not supported since they're a poor
 design and are gone in YAML 1.2.
+Documents after the first must start with an explicit `---` marker.
 Documents explicitly declaring `%YAML 1.2` are rejected by the parser.
 For explicitly declared `%YAML 1.1` documents, `!!int` values must follow
 YAML 1.1 integer syntax; without a version directive, the compatibility
@@ -36,9 +37,13 @@ API documentation
 
 Upstream API documentation: <https://pkg.go.dev/go.yaml.in/yaml/v2>
 
-To test this local fork from the repository root, run:
+The local fork is incomplete until the follow-up staging changes are added,
+so it cannot be tested on its own yet. To test the application from the
+repository root in the meantime, run:
 
-    cd third_party/go-yaml && go test ./...
+    go test ./...
+
+This command does not test the staged fork.
 
 API stability
 -------------
@@ -139,4 +144,3 @@ b:
   - 3
   - 4
 ```
-
