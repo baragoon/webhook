@@ -565,6 +565,7 @@ func TestHooksLoadYAMLLegacyNumericStrings(t *testing.T) {
 		{"-1.23456789012345e+20", "-1.2345679e+20"},
 		{"18446744073709551615", "18446744073709551615"},
 		{"'1.23456789012345'", "1.23456789012345"},
+		{"'1.2345679'", "1.2345679"},
 	} {
 		t.Run(tt.scalar, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "hooks.yaml")
