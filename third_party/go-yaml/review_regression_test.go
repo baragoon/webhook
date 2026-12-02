@@ -263,12 +263,17 @@ func TestEncodingDetectionDefersErrorWithBufferedBytes(t *testing.T) {
 func TestReaderLookaheadBeyondWorkingBuffer(t *testing.T) {
 	p := newParserFromReader(strings.NewReader("abcdefghijklmnop"))
 	defer p.destroy()
-	p.parser.buffer = make([]byte, 0, 16)
-	if !yaml_parser_update_buffer(&p.parser, 12) {
+	const initialCapacity = 16
+	const want = "abcdefghijklm"
+	p.parser.buffer = make([]byte, 0, initialCapacity)
+	if !yaml_parser_update_buffer(&p.parser, len(want)) {
 		t.Fatalf("lookahead failed: %s", p.parser.problem)
 	}
-	if string(p.parser.buffer[:12]) != "abcdefghijkl" {
-		t.Fatalf("lookahead = %q", p.parser.buffer)
+	if cap(p.parser.buffer) <= initialCapacity {
+		t.Fatalf("buffer capacity = %d, want growth beyond %d", cap(p.parser.buffer), initialCapacity)
+	}
+	if len(p.parser.buffer) < len(want) || string(p.parser.buffer[:len(want)]) != want {
+		t.Fatalf("lookahead = %q, want prefix %q", p.parser.buffer, want)
 	}
 }
 

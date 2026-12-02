@@ -2,6 +2,7 @@ package yaml
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -65,6 +66,7 @@ func TestScannerReviewTagURIHashAndComment(t *testing.T) {
 
 func TestScannerReviewBOMBoundaries(t *testing.T) {
 	for _, input := range []string{
+		"# leading comment\n\n\ufefffirst\n",
 		"\ufeff---\nfirst\n",
 		"\ufeff%YAML 1.1\n---\nfirst\n",
 		"first\n\ufeff%YAML 1.1\n---\nsecond\n",
@@ -83,6 +85,9 @@ func TestScannerReviewBOMBoundaries(t *testing.T) {
 		if _, problem := scannerReviewTokens(input); problem == "" {
 			t.Errorf("invalid BOM placement accepted: %q", input)
 		}
+	}
+	if _, problem := scannerReviewTokens("&anchor\n\ufeffvalue\n"); !strings.Contains(problem, "expected document start after byte order mark") {
+		t.Errorf("BOM after anchor: got %q, want a document start error", problem)
 	}
 }
 

@@ -382,8 +382,9 @@ func allowedAliasRatio(decodeCount int) float64 {
 		return 0.10
 	default:
 		// scale smoothly from 99% down to 10% over the range.
-		// At the endpoints, this permits 396,000 and 400,000 alias-driven
-		// decodes respectively; intermediate limits may be higher.
+		// This permits 396,000 alias-driven decodes at the low endpoint
+		// and 400,000 at the high endpoint. The limit peaks at about
+		// 1.2 million alias-driven decodes within the range.
 		return 0.99 - 0.89*(float64(decodeCount-alias_ratio_range_low)/alias_ratio_range)
 	}
 }
