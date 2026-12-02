@@ -375,7 +375,7 @@ func yaml_emitter_emit_document_start(emitter *yaml_emitter_t, event *yaml_event
 				if !yaml_emitter_write_tag_handle(emitter, tag_directive.handle) {
 					return false
 				}
-				if !yaml_emitter_write_tag_content(emitter, tag_directive.prefix, true) {
+				if !yaml_emitter_write_tag_content(emitter, tag_directive.prefix, true, false) {
 					return false
 				}
 				if !yaml_emitter_write_indent(emitter) {
@@ -830,7 +830,11 @@ func yaml_emitter_select_scalar_style(emitter *yaml_emitter_t, event *yaml_event
 	if style == yaml_PLAIN_SCALAR_STYLE {
 		if len(emitter.scalar_data.value) == 0 {
 			if !emitter.mapping_context && len(event.anchor) == 0 && (emitter.flow_level > 0 || emitter.simple_key_context) {
-				style = yaml_SINGLE_QUOTED_SCALAR_STYLE
+				if no_tag && event.implicit && !event.quoted_implicit {
+					emitter.scalar_data.value = []byte("null")
+				} else {
+					style = yaml_SINGLE_QUOTED_SCALAR_STYLE
+				}
 			}
 		} else if emitter.flow_level > 0 && !emitter.scalar_data.flow_plain_allowed ||
 			emitter.flow_level == 0 && !emitter.scalar_data.block_plain_allowed {
@@ -883,7 +887,7 @@ func yaml_emitter_process_tag(emitter *yaml_emitter_t) bool {
 			return false
 		}
 		if len(emitter.tag_data.suffix) > 0 {
-			if !yaml_emitter_write_tag_content(emitter, emitter.tag_data.suffix, false) {
+			if !yaml_emitter_write_tag_content(emitter, emitter.tag_data.suffix, false, true) {
 				return false
 			}
 		}
@@ -892,7 +896,7 @@ func yaml_emitter_process_tag(emitter *yaml_emitter_t) bool {
 		if !yaml_emitter_write_indicator(emitter, []byte("!<"), true, false, false) {
 			return false
 		}
-		if !yaml_emitter_write_tag_content(emitter, emitter.tag_data.suffix, false) {
+		if !yaml_emitter_write_tag_content(emitter, emitter.tag_data.suffix, false, false) {
 			return false
 		}
 		if !yaml_emitter_write_indicator(emitter, []byte{'>'}, false, false, false) {
@@ -951,6 +955,9 @@ func yaml_emitter_analyze_tag_directive(emitter *yaml_emitter_t, tag_directive *
 	}
 	if len(prefix) == 0 {
 		return yaml_emitter_set_emitter_error(emitter, "tag prefix must not be empty")
+	}
+	if !utf8.Valid(prefix) {
+		return yaml_emitter_set_emitter_error(emitter, "tag prefix must be valid UTF-8")
 	}
 	return true
 }
@@ -1270,7 +1277,7 @@ func yaml_emitter_write_tag_handle(emitter *yaml_emitter_t, value []byte) bool {
 	return true
 }
 
-func yaml_emitter_write_tag_content(emitter *yaml_emitter_t, value []byte, need_whitespace bool) bool {
+func yaml_emitter_write_tag_content(emitter *yaml_emitter_t, value []byte, need_whitespace, escape_flow bool) bool {
 	if need_whitespace && !emitter.whitespace {
 		if !put(emitter, ' ') {
 			return false
@@ -1279,8 +1286,10 @@ func yaml_emitter_write_tag_content(emitter *yaml_emitter_t, value []byte, need_
 	for i := 0; i < len(value); {
 		var must_write bool
 		switch value[i] {
-		case ';', '/', '?', ':', '@', '&', '=', '+', '$', ',', '_', '.', '~', '*', '\'', '(', ')', '[', ']':
+		case ';', '/', '?', ':', '@', '&', '=', '+', '$', '_', '.', '~', '*', '\'', '(', ')':
 			must_write = true
+		case ',', '[', ']':
+			must_write = !escape_flow
 		default:
 			must_write = is_alpha(value, i)
 		}

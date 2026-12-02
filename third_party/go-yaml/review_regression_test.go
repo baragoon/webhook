@@ -1171,6 +1171,30 @@ func TestScalarResolutionBoundaries(t *testing.T) {
 	}
 }
 
+func TestDecimalFloatInt64LowerBound(t *testing.T) {
+	for _, tt := range []struct {
+		doc  string
+		want int64
+		ok   bool
+	}{
+		{"-9223372036854775809.0", 0, false},
+		{"-9223372036854775808.0001", 0, false},
+		{"-92233720368547758080001e-4", 0, false},
+		{"!!float -9223372036854775808.0001", 0, false},
+		{"-9223372036854775808.0", math.MinInt64, true},
+		{"-92233720368547758080e-1", math.MinInt64, true},
+		{"-9223372036854775807.9", math.MinInt64, true},
+		{"-9223372036854775000.0", -9223372036854774784, true},
+		{"42.0", 42, true},
+	} {
+		var got int64
+		err := Unmarshal([]byte(tt.doc), &got)
+		if (err == nil) != tt.ok || tt.ok && got != tt.want {
+			t.Errorf("%s = %d, %v; want %d, ok %t", tt.doc, got, err, tt.want, tt.ok)
+		}
+	}
+}
+
 func TestFlowIndicatorsAndUnicode(t *testing.T) {
 	var out interface{}
 	for _, doc := range []string{"[: value]", "{: value}", "[? : value]", `{"name":1}`, "{key:}", "{key:[]}", "[?name, :name, https://example.com]"} {
