@@ -634,6 +634,9 @@ func (d *decoder) scalar(n *node, out reflect.Value) bool {
 				}
 				break
 			}
+			if resolved == -0x1p63 && decimalBelowMinInt64(n.value) {
+				break
+			}
 			if resolved >= -0x1p63 && resolved < 0x1p63 && !out.OverflowInt(int64(resolved)) {
 				out.SetInt(int64(resolved))
 				return true
@@ -1114,6 +1117,34 @@ func exactDecimalKey(value string) (sourceYAMLDecimalKey, bool) {
 	scale.Sub(&scale, big.NewInt(int64(len(fraction))))
 	scale.Add(&scale, big.NewInt(int64(len(digits)-len(trimmed))))
 	return sourceYAMLDecimalKey(sign + trimmed + "e" + scale.String()), true
+}
+
+func decimalBelowMinInt64(value string) bool {
+	key, ok := exactDecimalKey(value)
+	if !ok || !strings.HasPrefix(string(key), "-") {
+		return false
+	}
+	digits, exponent, _ := strings.Cut(string(key)[1:], "e")
+	var scale big.Int
+	scale.SetString(exponent, 10)
+	scale.Add(&scale, big.NewInt(int64(len(digits))))
+	switch scale.Cmp(big.NewInt(19)) {
+	case -1:
+		return false
+	case 1:
+		return true
+	}
+	const limit = "9223372036854775808"
+	for i := 0; i < len(limit); i++ {
+		digit := byte('0')
+		if i < len(digits) {
+			digit = digits[i]
+		}
+		if digit != limit[i] {
+			return digit > limit[i]
+		}
+	}
+	return len(digits) > len(limit)
 }
 
 func (d *decoder) sourceNodeIdentity(n *node, mapType reflect.Type) interface{} {
