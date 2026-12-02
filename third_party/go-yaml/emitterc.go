@@ -887,7 +887,7 @@ func yaml_emitter_process_tag(emitter *yaml_emitter_t) bool {
 			return false
 		}
 		if len(emitter.tag_data.suffix) > 0 {
-			if !yaml_emitter_write_tag_content(emitter, emitter.tag_data.suffix, false, true) {
+			if !yaml_emitter_write_tag_content(emitter, emitter.tag_data.suffix, false, false) {
 				return false
 			}
 		}
@@ -896,7 +896,7 @@ func yaml_emitter_process_tag(emitter *yaml_emitter_t) bool {
 		if !yaml_emitter_write_indicator(emitter, []byte("!<"), true, false, false) {
 			return false
 		}
-		if !yaml_emitter_write_tag_content(emitter, emitter.tag_data.suffix, false, false) {
+		if !yaml_emitter_write_tag_content(emitter, emitter.tag_data.suffix, false, true) {
 			return false
 		}
 		if !yaml_emitter_write_indicator(emitter, []byte{'>'}, false, false, false) {
@@ -1000,8 +1000,14 @@ func yaml_emitter_analyze_tag(emitter *yaml_emitter_t, tag []byte) bool {
 	for i := 0; i < len(emitter.tag_directives); i++ {
 		tag_directive := &emitter.tag_directives[i]
 		if len(tag) > len(tag_directive.prefix) && bytes.HasPrefix(tag, tag_directive.prefix) {
+			suffix := tag[len(tag_directive.prefix):]
+			// The scanner preserves percent escapes, so escaping these
+			// delimiters in shorthand would change the tag's identity.
+			if bytes.IndexAny(suffix, ",[]") >= 0 {
+				break
+			}
 			emitter.tag_data.handle = tag_directive.handle
-			emitter.tag_data.suffix = tag[len(tag_directive.prefix):]
+			emitter.tag_data.suffix = suffix
 			return true
 		}
 	}
@@ -1277,19 +1283,26 @@ func yaml_emitter_write_tag_handle(emitter *yaml_emitter_t, value []byte) bool {
 	return true
 }
 
-func yaml_emitter_write_tag_content(emitter *yaml_emitter_t, value []byte, need_whitespace, escape_flow bool) bool {
+func yaml_emitter_write_tag_content(emitter *yaml_emitter_t, value []byte, need_whitespace, verbatim bool) bool {
 	if need_whitespace && !emitter.whitespace {
 		if !put(emitter, ' ') {
 			return false
 		}
 	}
 	for i := 0; i < len(value); {
+		if verbatim && value[i] == '%' && i+2 < len(value) && is_hex(value, i+1) && is_hex(value, i+2) {
+			if !write_all(emitter, value[i:i+3]) {
+				return false
+			}
+			i += 3
+			continue
+		}
 		var must_write bool
 		switch value[i] {
-		case ';', '/', '?', ':', '@', '&', '=', '+', '$', '_', '.', '~', '*', '\'', '(', ')':
+		case ';', '/', '?', ':', '@', '&', '=', '+', '$', ',', '_', '.', '~', '*', '\'', '(', ')', '[', ']':
 			must_write = true
-		case ',', '[', ']':
-			must_write = !escape_flow
+		case '!', '#':
+			must_write = verbatim
 		default:
 			must_write = is_alpha(value, i)
 		}

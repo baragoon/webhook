@@ -157,34 +157,52 @@ func TestEmitterRejectsInvalidUTF8TagDirectivePrefix(t *testing.T) {
 	}
 }
 
-func TestEmitterEscapesFlowCharactersInTagSuffix(t *testing.T) {
-	for _, style := range []yaml_sequence_style_t{yaml_BLOCK_SEQUENCE_STYLE, yaml_FLOW_SEQUENCE_STYLE} {
-		e := newEncoder()
-		e.init()
-		directives := []yaml_tag_directive_t{{handle: []byte("!e!"), prefix: []byte("tag:example.org,2024:")}}
-		yaml_document_start_event_initialize(&e.event, nil, directives, true)
-		e.emit()
-		yaml_sequence_start_event_initialize(&e.event, nil, nil, true, style)
-		e.emit()
-		yaml_scalar_event_initialize(&e.event, nil, []byte("tag:example.org,2024:a,b[c]"), []byte("value"), false, false, yaml_PLAIN_SCALAR_STYLE)
-		e.emit()
-		yaml_sequence_end_event_initialize(&e.event)
-		e.emit()
-		yaml_document_end_event_initialize(&e.event, true)
-		e.emit()
-		e.finish()
+func TestEmitterPreservesTagSuffixIdentity(t *testing.T) {
+	const prefix = "tag:example.org,2024:"
+	for _, tc := range []struct {
+		tag  string
+		want string
+	}{
+		{prefix + "a,b", "!<" + prefix + "a,b>"},
+		{prefix + "a[b", "!<" + prefix + "a[b>"},
+		{prefix + "a]b", "!<" + prefix + "a]b>"},
+		{prefix + "plain", "!e!plain"},
+		{"!a,b%2f#fragment", "!<!a,b%2f#fragment>"},
+		{"!plain", "!plain"},
+	} {
+		t.Run(tc.tag, func(t *testing.T) {
+			for _, style := range []yaml_sequence_style_t{yaml_BLOCK_SEQUENCE_STYLE, yaml_FLOW_SEQUENCE_STYLE} {
+				e := newEncoder()
+				defer e.destroy()
+				e.init()
+				directives := []yaml_tag_directive_t{{handle: []byte("!e!"), prefix: []byte(prefix)}}
+				yaml_document_start_event_initialize(&e.event, nil, directives, true)
+				e.emit()
+				yaml_sequence_start_event_initialize(&e.event, nil, nil, true, style)
+				e.emit()
+				yaml_scalar_event_initialize(&e.event, nil, []byte(tc.tag), []byte("value"), false, false, yaml_PLAIN_SCALAR_STYLE)
+				e.emit()
+				yaml_sequence_end_event_initialize(&e.event)
+				e.emit()
+				yaml_document_end_event_initialize(&e.event, true)
+				e.emit()
+				e.finish()
 
-		events, problem := parseReviewEvents(t, string(e.out))
-		found := false
-		for _, event := range events {
-			if event.typ == yaml_SCALAR_EVENT && string(event.value) == "value" {
-				found = string(event.tag) == "tag:example.org,2024:a%2Cb%5Bc%5D"
+				if !strings.Contains(string(e.out), tc.want+" value") {
+					t.Errorf("style %v: output %q does not contain %q before value", style, e.out, tc.want)
+				}
+				events, problem := parseReviewEvents(t, string(e.out))
+				var parsedTag string
+				for _, event := range events {
+					if event.typ == yaml_SCALAR_EVENT && string(event.value) == "value" {
+						parsedTag = string(event.tag)
+					}
+				}
+				if problem != "" || parsedTag != tc.tag {
+					t.Errorf("style %v: parsed tag %q, want %q; problem %q; output %q", style, parsedTag, tc.tag, problem, e.out)
+				}
 			}
-		}
-		if problem != "" || !found || !strings.Contains(string(e.out), "!e!a%2Cb%5Bc%5D") {
-			t.Errorf("style %v: output %q, parsed %t, problem %q", style, e.out, found, problem)
-		}
-		e.destroy()
+		})
 	}
 }
 
