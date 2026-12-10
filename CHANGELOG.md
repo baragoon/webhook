@@ -2,6 +2,14 @@
 
 <!-- markdownlint-disable MD013 -->
 
+## [1.1.3](https://github.com/baragoon/webhook/compare/v1.1.2...v1.1.3) (2026-12-10)
+
+
+### Bug Fixes
+
+* **deps:** update module golang.org/x/sys to v0.51.0 ([#59](https://github.com/baragoon/webhook/issues/59)) ([9ee735c](https://github.com/baragoon/webhook/commit/9ee735c2e7c906544964060b1c76e6d3a8e3574f))
+* **deps:** update module golang.org/x/text to v0.45.0 ([#60](https://github.com/baragoon/webhook/issues/60)) ([82ffc1d](https://github.com/baragoon/webhook/commit/82ffc1de3f674aafa31968a056b3bf5e41f2186f))
+
 ## [1.1.2](https://github.com/baragoon/webhook/compare/v1.1.1...v1.1.2) (2026-12-05)
 
 
