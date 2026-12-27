@@ -2,6 +2,18 @@
 
 <!-- markdownlint-disable MD013 -->
 
+## [1.1.4](https://github.com/baragoon/webhook/compare/v1.1.3...v1.1.4) (2026-12-27)
+
+
+### Miscellaneous Chores
+
+* add release-please configuration and manifest files ([4bd2608](https://github.com/baragoon/webhook/commit/4bd2608bd8daf4779a9bc767f7a1a8b643d034af))
+* **deps:** update actions/create-github-app-token action to v3.5.0 ([#68](https://github.com/baragoon/webhook/issues/68)) ([286ed4e](https://github.com/baragoon/webhook/commit/286ed4e6c0899d299fef726fe2202e1d25b2e6b8))
+* **deps:** update alpine:3.25 docker digest to deacde4 ([#66](https://github.com/baragoon/webhook/issues/66)) ([fb5b15b](https://github.com/baragoon/webhook/commit/fb5b15b560e6fe302eb5644316bbbbb2f85f2d7c))
+* **deps:** update golang:1.27.5-alpine docker digest to 116c17d ([#64](https://github.com/baragoon/webhook/issues/64)) ([36658dc](https://github.com/baragoon/webhook/commit/36658dcbbc049f046391001ba67ceacc4c33dbee))
+* **deps:** update golang:1.27.5-alpine docker digest to 8a75a68 ([#67](https://github.com/baragoon/webhook/issues/67)) ([72a5629](https://github.com/baragoon/webhook/commit/72a5629c767d99d0400ca3c6b71d432c25a11ca0))
+* **deps:** update googleapis/release-please-action action to v5.0.4 ([#65](https://github.com/baragoon/webhook/issues/65)) ([a7977ae](https://github.com/baragoon/webhook/commit/a7977aecea4feadb839c56932d545542b37cf2d3))
+
 ## [1.1.3](https://github.com/baragoon/webhook/compare/v1.1.2...v1.1.3) (2026-12-10)
 
 
